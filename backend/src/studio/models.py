@@ -55,6 +55,13 @@ EventType = Literal[
     "spend.approval",   # 需要批准
     "spend.blocked",    # 被预算拦下
     "engine.status",    # gflow serve 启停、版本
+    # 工作台自己发起的请求（交给 gflow 之前的阶段）
+    "job.scheduled",    # 已排定，撤回窗口内
+    "job.undone",       # 撤回，未提交
+    "job.waiting",      # 等节奏或等批准
+    "job.dispatched",   # 已交给 gflow，data 带 task_id
+    "job.rejected",     # 被预算拦下或批准被拒
+    "job.error",        # 交给 gflow 时出错
 ]
 
 
