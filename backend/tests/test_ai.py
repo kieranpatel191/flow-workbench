@@ -102,6 +102,10 @@ def fake_bin(tmp_path, monkeypatch):
     _install(bindir, "agy", FAKE_ACP)
     _install(bindir, "claude", FAKE_CLAUDE)
     _install(bindir, "codex", FAKE_CODEX)
+    if IS_WIN:
+        real = drivers.command_for
+        monkeypatch.setattr(drivers, "command_for", lambda b, a: [sys.executable, str(b.with_name(b.stem + "_impl.py")), *a]
+                            if (b.parent == bindir) else real(b, a))
     return bindir, log
 
 
@@ -300,3 +304,22 @@ def test_error_text_drops_node_noise_and_explains_login():
     assert "trace-warnings" not in msg and "ExperimentalWarning" not in msg
     assert msg.startswith("还没登录或没配置密钥") and "MISSING_CREDENTIAL" in msg
     assert _clean_err("boom: disk full") == "boom: disk full"
+
+
+def test_npm_cmd_shim_runs_node_script_directly(tmp_path):
+    """Windows 的 npm 外壳：直接 node 跑脚本，不经 cmd.exe（多行的系统说明不会被截断）。"""
+    from studio.ai.catalog import command_for, npm_shim_target
+    pkg = tmp_path / "node_modules" / "@anthropic-ai" / "claude-code"
+    pkg.mkdir(parents=True)
+    (pkg / "cli.js").write_text("// cli", encoding="utf-8")
+    shim = tmp_path / "claude.cmd"
+    shim.write_text('@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n'
+                    'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*\r\n',
+                    encoding="utf-8")
+    node, script = npm_shim_target(shim)
+    assert script == (pkg / "cli.js").resolve()
+    cmd = command_for(shim, ["-p", "第一行\n第二行 | <x>"])
+    assert cmd[1] == str((pkg / "cli.js").resolve()) and cmd[-1] == "第一行\n第二行 | <x>" and cmd[0] != "cmd"
+    other = tmp_path / "tool.bat"
+    other.write_text("@echo hi\r\n", encoding="utf-8")
+    assert command_for(other, ["a"])[:2] == ["cmd", "/c"]

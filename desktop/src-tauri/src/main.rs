@@ -1,13 +1,14 @@
-// Flow 工作台的 Mac 外壳：
+// Flow 工作台的桌面外壳（macOS / Windows）：
 // - 启动时拉起本机后端（studio serve），退出时让它正常关闭（它会顺带关掉 gflow serve）；
 // - 窗口直接加载 http://127.0.0.1:8780，界面与浏览器里的完全一样；
-// - 通知和 Dock 角标由这里订阅后端的实时事件来做，网页本身拿不到这些原生能力。
+// - 通知和角标（macOS Dock 数字 / Windows 任务栏闪烁）由这里订阅后端的实时事件来做，网页拿不到这些原生能力；
+// - 找不到后端时，启动页让你选一次 flow-workbench 文件夹，记住以后不再问。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Mutex;
@@ -16,7 +17,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tauri::menu::{AboutMetadata, Menu, PredefinedMenuItem, Submenu};
-use tauri::{AppHandle, Manager, RunEvent, Runtime, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 
@@ -25,24 +26,58 @@ const ORIGIN: &str = "http://127.0.0.1:8780";
 
 static BADGE: AtomicI64 = AtomicI64::new(0);
 static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
+static BOOTING: AtomicBool = AtomicBool::new(false);
 
 struct Backend(Mutex<Option<Child>>);
 
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+    let v = if cfg!(windows) { std::env::var("USERPROFILE") } else { std::env::var("HOME") };
+    PathBuf::from(v.unwrap_or_else(|_| ".".into()))
 }
 
-/// 后端可执行文件：默认用仓库里 uv 环境的 studio。
-/// 这样上游 gflow-cli 升级（在 backend 目录 uv sync）不需要重新打包应用。
-fn backend_bin() -> PathBuf {
-    if let Ok(p) = std::env::var("FLOW_STUDIO_BACKEND") {
-        return PathBuf::from(p);
+// ---------------------------------------------------------------- 找后端
+/// 仓库目录里的后端程序（uv 环境里的 studio）
+fn studio_in(repo: &Path) -> PathBuf {
+    if cfg!(windows) {
+        repo.join("backend").join(".venv").join("Scripts").join("studio.exe")
+    } else {
+        repo.join("backend").join(".venv").join("bin").join("studio")
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../backend/.venv/bin/studio")
+}
+
+fn saved_repo_file(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_config_dir().ok().map(|d| d.join("backend-repo.txt"))
+}
+
+/// 依次找：环境变量 → 你选过的文件夹 → 构建时的仓库 → 几个常见位置
+fn find_backend(app: &AppHandle) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("FLOW_STUDIO_BACKEND") {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut repos: Vec<PathBuf> = Vec::new();
+    if let Some(f) = saved_repo_file(app) {
+        if let Ok(s) = fs::read_to_string(f) {
+            repos.push(PathBuf::from(s.trim()));
+        }
+    }
+    repos.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(".."));
+    let h = home();
+    for rel in ["development/flow-workbench", "flow-workbench", "Documents/flow-workbench", "Desktop/flow-workbench", "code/flow-workbench", "Projects/flow-workbench"] {
+        repos.push(h.join(rel));
+    }
+    repos.into_iter().map(|r| studio_in(&r)).find(|p| p.is_file())
 }
 
 fn log_path() -> PathBuf {
-    home().join("Library/Logs/FlowStudio/backend.log")
+    if cfg!(windows) {
+        let base = std::env::var("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|_| home().join("AppData").join("Local"));
+        base.join("FlowStudio").join("Logs").join("backend.log")
+    } else {
+        home().join("Library/Logs/FlowStudio/backend.log")
+    }
 }
 
 fn port_open() -> bool {
@@ -50,50 +85,129 @@ fn port_open() -> bool {
 }
 
 /// 已经有后端在跑（比如开发时手动起的）就直接用；否则拉起一个。
-/// 用交互式 zsh 启动：从访达打开的应用拿不到 ~/.zshrc 里的代理等环境变量，gflow 会连不上 Google。
-fn start_backend() -> Result<Option<Child>, String> {
+fn start_backend(bin: &Path) -> Result<Option<Child>, String> {
     if port_open() {
         return Ok(None);
-    }
-    let bin = backend_bin();
-    if !bin.exists() {
-        return Err(format!("找不到后端程序：\n{}\n在仓库的 backend 目录运行 uv sync 后再打开", bin.display()));
     }
     let log = log_path();
     let _ = fs::create_dir_all(log.parent().unwrap());
     let out = OpenOptions::new().create(true).append(true).open(&log).map_err(|e| e.to_string())?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
-    Command::new("/bin/zsh")
-        .arg("-ilc")
-        .arg(format!("exec \"$0\" serve --port {PORT}"))
-        .arg(&bin)
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err)
-        .spawn()
-        .map(Some)
-        .map_err(|e| format!("后端没能启动：{e}"))
+    let mut cmd = backend_command(bin);
+    cmd.stdin(Stdio::null()).stdout(out).stderr(err);
+    cmd.spawn().map(Some).map_err(|e| format!("后端没能启动：{e}"))
 }
 
-/// 先请它正常退出（uvicorn 会关掉 gflow serve），5 秒还没退再强制结束。
+#[cfg(not(windows))]
+fn backend_command(bin: &Path) -> Command {
+    // 用交互式 zsh 启动：从访达打开的应用拿不到 ~/.zshrc 里的代理等环境变量，gflow 会连不上 Google。
+    let mut c = Command::new("/bin/zsh");
+    c.arg("-ilc").arg(format!("exec \"$0\" serve --port {PORT}")).arg(bin);
+    c
+}
+
+#[cfg(windows)]
+fn backend_command(bin: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000; // 不弹黑色命令行窗口
+    let mut c = Command::new(bin);
+    c.args(["serve", "--port", &PORT.to_string()]).creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
+/// 让后端正常退出（会关掉 gflow serve）；Windows 没有 SIGTERM，就连同子进程一起结束。
 fn stop_backend(child: &mut Child) {
-    let _ = Command::new("/bin/kill").args(["-TERM", &child.id().to_string()]).status();
-    for _ in 0..50 {
-        if let Ok(Some(_)) = child.try_wait() {
-            return;
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("/bin/kill").args(["-TERM", &child.id().to_string()]).status();
+        for _ in 0..50 {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
         }
-        thread::sleep(Duration::from_millis(100));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill").args(["/PID", &child.id().to_string(), "/T", "/F"]).creation_flags(0x0800_0000).status();
     }
     let _ = child.kill();
     let _ = child.wait();
 }
 
+fn show_error(window: &WebviewWindow, title: &str, detail: &str, can_pick: bool) {
+    let js = format!(
+        "window.showError && showError({}, {}, {})",
+        serde_json::to_string(title).unwrap(),
+        serde_json::to_string(detail).unwrap(),
+        can_pick
+    );
+    let _ = window.eval(&js);
+}
+
+/// 找后端 → 拉起 → 等就绪 → 窗口切到工作台 → 开始收事件
+fn boot(app: AppHandle, window: WebviewWindow) {
+    if BOOTING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    thread::spawn(move || {
+        let done = |w: &WebviewWindow, t: &str, d: &str, pick: bool| {
+            show_error(w, t, d, pick);
+            BOOTING.store(false, Ordering::SeqCst);
+        };
+        let child = if port_open() {
+            None
+        } else {
+            let Some(bin) = find_backend(&app) else {
+                return done(&window, "没找到工作台后端",
+                    "先把 flow-workbench 仓库克隆到本机，在 backend 目录运行 uv sync，\n然后点下面的按钮选中这个仓库文件夹。", true);
+            };
+            match start_backend(&bin) {
+                Ok(c) => c,
+                Err(e) => return done(&window, "工作台后端没起来", &e, true),
+            }
+        };
+        *app.state::<Backend>().0.lock().unwrap() = child;
+        for _ in 0..240 {
+            if port_open() {
+                let _ = window.navigate(url::Url::parse(&format!("{ORIGIN}/")).unwrap());
+                let h = app.clone();
+                thread::spawn(move || watch_events(h));
+                BOOTING.store(false, Ordering::SeqCst);
+                return;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        let detail = format!("等了 60 秒还没响应。日志在\n{}", log_path().display());
+        done(&window, "工作台后端没响应", &detail, true);
+    });
+}
+
+/// 启动页上的「选择 flow-workbench 文件夹」
+#[tauri::command]
+async fn choose_backend(app: AppHandle) -> Result<String, String> {
+    let picked = app.dialog().file().set_title("选择 flow-workbench 仓库文件夹").blocking_pick_folder();
+    let Some(dir) = picked.and_then(|p| p.into_path().ok()) else {
+        return Err("没有选择".into());
+    };
+    let bin = studio_in(&dir);
+    if !bin.is_file() {
+        return Err(format!("这个文件夹里还没装好后端：{}\n在它的 backend 目录运行 uv sync 再试", bin.display()));
+    }
+    if let Some(f) = saved_repo_file(&app) {
+        let _ = fs::create_dir_all(f.parent().unwrap());
+        let _ = fs::write(f, dir.display().to_string());
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        boot(app.clone(), w);
+    }
+    Ok(dir.display().to_string())
+}
+
+// ---------------------------------------------------------------- 通知与角标
 fn http() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(None::<Duration>)
-        .build()
-        .expect("http client")
+    reqwest::blocking::Client::builder().no_proxy().timeout(None::<Duration>).build().expect("http client")
 }
 
 /// 还在 Flow 上跑的任务数（退出前提醒用）
@@ -101,24 +215,26 @@ fn active_tasks() -> usize {
     let Ok(client) = reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_millis(1200)).build() else { return 0 };
     let Ok(resp) = client.get(format!("{ORIGIN}/api/state")).send() else { return 0 };
     let Ok(v) = resp.text().map(|t| serde_json::from_str::<Value>(&t).unwrap_or(Value::Null)) else { return 0 };
-    v["tasks"].as_array().map_or(0, |ts| {
-        ts.iter()
-            .filter(|t| matches!(t["stage"].as_str(), Some("submitted" | "generating")))
-            .count()
-    })
+    v["tasks"].as_array().map_or(0, |ts| ts.iter().filter(|t| matches!(t["stage"].as_str(), Some("submitted" | "generating"))).count())
 }
 
 fn set_badge(app: &AppHandle, n: i64) {
     BADGE.store(n, Ordering::SeqCst);
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.set_badge_count(if n > 0 { Some(n) } else { None });
+        #[cfg(target_os = "macos")]
+        {
+            let _ = w.set_badge_count(if n > 0 { Some(n) } else { None });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Windows：任务栏图标闪一下，直到你切回窗口
+            let _ = w.request_user_attention(if n > 0 { Some(tauri::UserAttentionType::Informational) } else { None });
+        }
     }
 }
 
 fn window_focused(app: &AppHandle) -> bool {
-    app.get_webview_window("main")
-        .map(|w| w.is_focused().unwrap_or(false) && w.is_visible().unwrap_or(false))
-        .unwrap_or(false)
+    app.get_webview_window("main").map(|w| w.is_focused().unwrap_or(false) && w.is_visible().unwrap_or(false)).unwrap_or(false)
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -130,9 +246,7 @@ fn short(s: &str, n: usize) -> String {
 fn on_event(app: &AppHandle, kind: &str, raw: &str) {
     let Ok(v) = serde_json::from_str::<Value>(raw) else { return };
     let d = &v["data"];
-    let reasons = || {
-        d["reasons"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("；")).unwrap_or_default()
-    };
+    let reasons = || d["reasons"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("；")).unwrap_or_default();
     let what = |task: &Value| {
         let p = task["prompt_preview"].as_str().unwrap_or("").trim();
         if p.is_empty() { "一个任务".to_string() } else { format!("「{}」", short(p, 28)) }
@@ -144,17 +258,12 @@ fn on_event(app: &AppHandle, kind: &str, raw: &str) {
             Some("unknown") => Some(("结果不明".into(), format!("{} 没拿到确认，可能已经在生成", what(&d["task"])))),
             _ => None,
         },
-        "spend.approval" => Some((
-            "需要你批准".into(),
-            format!("这次约 {} 点：{}", d["credits"].as_i64().map_or("—".into(), |c| c.to_string()), reasons()),
-        )),
+        "spend.approval" => Some(("需要你批准".into(), format!("这次约 {} 点：{}", d["credits"].as_i64().map_or("—".into(), |c| c.to_string()), reasons()))),
         "job.rejected" => {
             let r = reasons();
             if r.contains("你拒绝了") { None } else { Some(("没有提交，没扣点".into(), r)) }
         }
-        "pace.cooldown" if d["active"].as_bool() == Some(true) => {
-            Some(("Flow 暂时拒绝了提交".into(), "工作台已自动冷却，冷却结束后再继续".into()))
-        }
+        "pace.cooldown" if d["active"].as_bool() == Some(true) => Some(("Flow 暂时拒绝了提交".into(), "工作台已自动冷却，冷却结束后再继续".into())),
         _ => None,
     };
     let Some((title, body)) = msg else { return };
@@ -186,28 +295,55 @@ fn watch_events(app: AppHandle) {
     }
 }
 
+// ---------------------------------------------------------------- 打开链接 / 在访达或资源管理器里显示
 /// 只在「在访达中显示」时用：路径必须在你的用户目录里、且确实存在
 fn reveal(url: &url::Url) {
     let Some((_, p)) = url.query_pairs().find(|(k, _)| k == "path") else { return };
     let Ok(path) = fs::canonicalize(p.as_ref()) else { return };
-    if path.starts_with(home()) {
+    let Ok(h) = fs::canonicalize(home()) else { return };
+    if !path.starts_with(&h) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let s = path.display().to_string();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+        let _ = Command::new("explorer").arg(format!("/select,{s}")).status();
+    }
+    #[cfg(not(windows))]
+    {
         let _ = Command::new("/usr/bin/open").arg("-R").arg(path).status();
     }
 }
 
 fn open_external(url: &url::Url) {
-    if matches!(url.scheme(), "http" | "https") {
+    if !matches!(url.scheme(), "http" | "https") {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("explorer").arg(url.as_str()).status();
+    }
+    #[cfg(not(windows))]
+    {
         let _ = Command::new("/usr/bin/open").arg(url.as_str()).status();
     }
 }
 
-// 每个页面加载前注入：标记「在 Mac 应用里」，用系统红绿灯替换设计稿画的，并让工具栏空白处可以拖动窗口
+fn is_local_page(url: &url::Url) -> bool {
+    // macOS 上本地页面是 tauri://localhost，Windows 上是 http://tauri.localhost
+    url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost") || url.as_str().starts_with(ORIGIN) || url.scheme() == "about"
+}
+
+// 每个页面加载前注入：标记「在桌面应用里」与平台；macOS 用系统红绿灯替换设计稿画的，并让工具栏空白处可以拖动窗口
 const INIT_JS: &str = r#"
 (function () {
-  document.documentElement.classList.add("in-app");
+  var win = /Windows/.test(navigator.userAgent);
+  document.documentElement.classList.add("in-app", win ? "os-win" : "os-mac");
   if (location.origin !== "http://127.0.0.1:8780") return;
-  var css = ".in-app .lights{visibility:hidden}.in-app .tb{-webkit-user-select:none;user-select:none;cursor:default}";
+  var css = ".in-app .lights{visibility:hidden}.os-win .lights{display:none}.in-app .tb{-webkit-user-select:none;user-select:none;cursor:default}";
   document.addEventListener("DOMContentLoaded", function () { var s = document.createElement("style"); s.textContent = css; document.head.append(s); });
+  if (win) return;   // Windows 用系统标题栏，不需要自己处理拖动
   var skip = "button,input,textarea,select,a,label,[role=button],[contenteditable],.search,.conn,.seg,.chip,kbd";
   document.addEventListener("mousedown", function (e) {
     if (e.button !== 0 || !e.target.closest) return;
@@ -255,8 +391,11 @@ fn zh_menu<R: Runtime>(h: &AppHandle<R>) -> tauri::Result<Menu<R>> {
 }
 
 fn main() {
-    let app = tauri::Builder::default()
-        .menu(|h| zh_menu(h))
+    let mut builder = tauri::Builder::default();
+    if cfg!(target_os = "macos") {
+        builder = builder.menu(|h| zh_menu(h));   // Windows 上不显示菜单栏，快捷键照常可用
+    }
+    let app = builder
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.show();
@@ -266,15 +405,14 @@ fn main() {
         }))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![choose_backend])
         .setup(|app| {
-            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            #[allow(unused_mut)]
+            let mut wb = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Flow 工作台")
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(980.0, 640.0)
-                .title_bar_style(tauri::TitleBarStyle::Overlay)
-                .hidden_title(true)
-                .traffic_light_position(tauri::LogicalPosition::new(18.0, 25.0))
-                .disable_drag_drop_handler() // 交给网页处理：从访达拖文件进首帧
+                .disable_drag_drop_handler() // 交给网页处理：从访达 / 资源管理器拖文件进来
                 .initialization_script(INIT_JS)
                 .on_navigation(|url| {
                     if url.scheme() == "flowstudio" {
@@ -283,47 +421,27 @@ fn main() {
                         }
                         return false;
                     }
-                    let ok = url.scheme() == "tauri" || url.as_str().starts_with(ORIGIN) || url.scheme() == "about";
+                    let ok = is_local_page(url);
                     if !ok {
                         open_external(url);
                     }
                     ok
-                })
-                .build()?;
-
-            let handle = app.handle().clone();
+                });
+            #[cfg(target_os = "macos")]
+            {
+                wb = wb
+                    .title_bar_style(tauri::TitleBarStyle::Overlay)
+                    .hidden_title(true)
+                    .traffic_light_position(tauri::LogicalPosition::new(18.0, 25.0));
+            }
+            let window = wb.build()?;
             app.manage(Backend(Mutex::new(None)));
-            thread::spawn(move || {
-                match start_backend() {
-                    Ok(child) => {
-                        *handle.state::<Backend>().0.lock().unwrap() = child;
-                    }
-                    Err(e) => {
-                        let js = format!("showError({}, {})", serde_json::to_string("工作台后端没起来").unwrap(), serde_json::to_string(&e).unwrap());
-                        let _ = window.eval(&js);
-                        return;
-                    }
-                }
-                // 等后端就绪（最多 60 秒）再把窗口切过去
-                for _ in 0..240 {
-                    if port_open() {
-                        let url = url::Url::parse(&format!("{ORIGIN}/")).unwrap();
-                        let _ = window.navigate(url);
-                        let h2 = handle.clone();
-                        thread::spawn(move || watch_events(h2));
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(250));
-                }
-                let detail = format!("等了 60 秒还没响应。日志在\n{}", log_path().display());
-                let js = format!("showError({}, {})", serde_json::to_string("工作台后端没响应").unwrap(), serde_json::to_string(&detail).unwrap());
-                let _ = window.eval(&js);
-            });
+            boot(app.handle().clone(), window);
             Ok(())
         })
         .on_window_event(|window, event| match event {
-            // 关窗口只是藏起来（像「邮件」那样），后台任务继续跑；⌘Q 才真正退出
-            WindowEvent::CloseRequested { api, .. } => {
+            // macOS：关窗口只是藏起来（像「邮件」那样），后台任务继续跑；⌘Q 才真正退出。Windows 关窗口就是退出。
+            WindowEvent::CloseRequested { api, .. } if cfg!(target_os = "macos") => {
                 api.prevent_close();
                 let _ = window.hide();
             }
@@ -334,6 +452,7 @@ fn main() {
         .expect("启动失败");
 
     app.run(|app, event| match event {
+        #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.show();

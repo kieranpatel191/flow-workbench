@@ -969,6 +969,23 @@
   cmpClose = function () { $$("#cmpGrid video").forEach(v => v.pause()); _cmpClose(); };
   $("#cmpX").onclick = () => cmpClose();
 
+  // ---------- Windows：快捷键写成 Ctrl / Alt / Shift，不画苹果的红绿灯 ----------
+  if (/Windows/.test(navigator.userAgent)) {
+    document.documentElement.classList.add("os-win");
+    const st_ = document.createElement("style"); st_.textContent = ".os-win .lights{display:none}"; document.head.append(st_);
+    const MAP = [[/⌘\s?/g, "Ctrl+"], [/⌥\s?/g, "Alt+"], [/⇧\s?/g, "Shift+"], [/⌫/g, "Backspace"], [/访达/g, "资源管理器"]];
+    const fix = t => MAP.reduce((x, [re, to]) => x.replace(re, to), t);
+    const walk = root => {
+      if (root.nodeType === 3) { if (/[⌘⌥⇧⌫]|访达/.test(root.nodeValue)) root.nodeValue = fix(root.nodeValue); return; }
+      if (root.nodeType !== 1) return;
+      for (const at of ["title", "placeholder", "aria-label"]) { const v = root.getAttribute?.(at); if (v && /[⌘⌥⇧⌫]|访达/.test(v)) root.setAttribute(at, fix(v)); }
+      root.childNodes.forEach(walk);
+    };
+    walk(document.body);
+    new MutationObserver(ms => ms.forEach(m => { m.addedNodes.forEach(walk); if (m.type === "characterData") walk(m.target); if (m.type === "attributes") walk(m.target); }))
+      .observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["title", "placeholder", "aria-label"] });
+  }
+
   // ---------- 给导演助手（assistant.js）用的接口 ----------
   window.FS = {
     call, post, startJob, setWell, setExtend, loadMedia, refreshState, toastAct, kindLabel, fmtSec, store, shotCost, renderStory,

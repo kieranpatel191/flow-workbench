@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from studio.platform import sqlite_ro_uri
+
 import asyncio
 import hashlib
 import os
@@ -102,9 +104,8 @@ class MediaLibrary:
         if file_id is None:
             st = self._db_path.stat()
             file_id = (st.st_dev, st.st_ino)
-        uri_path = quote(self._db_path.resolve().as_posix(), safe="/:")
         conn = sqlite3.connect(
-            f"file:{uri_path}?mode=ro",
+            sqlite_ro_uri(self._db_path),
             uri=True,
             isolation_level=None,
             check_same_thread=False,

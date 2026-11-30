@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from dataclasses import asdict, dataclass, field
@@ -108,7 +109,9 @@ def resolve_bin(name: str, dirs: list[Path] | None = None) -> Path | None:
     name = name.strip()
     if not name:
         return None
-    exts = ["", ".exe", ".cmd", ".bat"] if IS_WIN else [""]
+    # Windows：npm 还会放一个没扩展名的 sh 脚本（给 Git Bash 用），Windows 起不来，只认 .exe / .cmd / .bat
+    has_ext = Path(name).suffix.lower() in (".exe", ".cmd", ".bat")
+    exts = ([""] if has_ext else [".exe", ".cmd", ".bat"]) if IS_WIN else [""]
     direct = Path(name)
     if direct.is_absolute() or "/" in name or "\\" in name:
         for e in exts:
@@ -138,9 +141,33 @@ def child_env(bin_path: Path | None = None) -> dict[str, str]:
     return env
 
 
+NPM_SHIM = re.compile(r'"%(?:dp0|~dp0)%\\?([^"%]+?\.(?:js|cjs|mjs))"', re.I)
+
+
+def npm_shim_target(cmd_file: Path) -> tuple[str, Path] | None:
+    """npm 生成的 .cmd 外壳里写着真正的脚本（"%dp0%/node_modules/…/cli.js"，路径用反斜杠）。
+    直接用 node 跑它，就不用经过 cmd.exe——cmd 会把参数里的换行截断、把 | < > & 当成命令符号。"""
+    try:
+        text = cmd_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    m = NPM_SHIM.search(text)
+    if not m:
+        return None
+    script = (cmd_file.parent / m.group(1).replace("\\", "/")).resolve()
+    if not script.is_file():
+        return None
+    local_node = cmd_file.parent / "node.exe"
+    node = str(local_node) if local_node.is_file() else (shutil.which("node") or "node")
+    return node, script
+
+
 def command_for(bin_path: Path, args: list[str]) -> list[str]:
-    """Windows 上 npm 装的命令是 .cmd 脚本，要经 cmd /c 才能起；其余直接执行。"""
-    if IS_WIN and bin_path.suffix.lower() in (".cmd", ".bat"):
+    """Windows 上 npm 装的命令是 .cmd 外壳：能认出就直接 node 脚本，认不出才经 cmd /c；其余直接执行。"""
+    if bin_path.suffix.lower() in (".cmd", ".bat"):
+        t = npm_shim_target(bin_path)
+        if t:
+            return [t[0], str(t[1]), *args]
         return ["cmd", "/c", str(bin_path), *args]
     return [str(bin_path), *args]
 

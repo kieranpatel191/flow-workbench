@@ -20,12 +20,14 @@ from typing import Any
 
 import structlog
 
+from studio.platform import venv_exe
+
 log = structlog.get_logger(__name__)
 
 
 def gflow_bin() -> str:
     """和工作台同一个环境里的 gflow，避免用到别处装的版本。"""
-    cand = Path(sys.executable).with_name("gflow")
+    cand = venv_exe("gflow")
     return str(cand) if cand.exists() else "gflow"
 
 

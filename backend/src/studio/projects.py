@@ -9,7 +9,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+
+from studio.platform import sqlite_ro_uri
 
 
 class ProjectsReader:
@@ -19,7 +20,7 @@ class ProjectsReader:
     def _connect(self) -> sqlite3.Connection | None:
         if not self._db_path.is_file():
             return None
-        conn = sqlite3.connect(f"file:{quote(self._db_path.resolve().as_posix(), safe='/:')}?mode=ro", uri=True)
+        conn = sqlite3.connect(sqlite_ro_uri(self._db_path), uri=True)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON")
         conn.execute("PRAGMA busy_timeout = 5000")

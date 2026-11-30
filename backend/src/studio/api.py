@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from studio.engine import Engine, EngineError
+from studio.platform import default_home
 from studio.frames import FrameError, Frames
 from studio.media import MediaLibrary
 from studio.projects import ProjectsReader
@@ -40,7 +41,7 @@ def now_iso() -> str:
 
 
 def studio_home() -> Path:
-    p = Path(os.environ.get("FLOW_STUDIO_HOME", Path.home() / "Library/Application Support/flow-studio"))
+    p = Path(os.environ.get("FLOW_STUDIO_HOME") or default_home())
     p.mkdir(parents=True, exist_ok=True)
     return p
 
@@ -356,7 +357,7 @@ class Studio:
         self.jobs: dict[str, Job] = {}
         self.reader = reader or GflowDbReader(gflow_db_path(), app_task_ids=self._app_task_ids)
         self.watcher = Watcher(self.reader)
-        thumbs_dir = Path(os.environ.get("FLOW_STUDIO_HOME", Path.home() / "Library/Application Support/flow-studio")) / "thumbs"
+        thumbs_dir = studio_home() / "thumbs"
         self.media = media or MediaLibrary(gflow_db_path(), thumbs_dir)
         self.quoter = quoter or Quoter()
         self.frames = Frames(studio_home() / "frames")
