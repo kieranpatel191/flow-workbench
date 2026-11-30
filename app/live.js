@@ -185,6 +185,18 @@
     if (m.res) args.resolution = st.res;
     const a = $("#wA")._it, b = st.wB;
     if (st.mode === "i2v") { if (!a?.path) throw new Error("图生视频要一张首帧：从作品里拖一张进来"); args.initial_frame = a.path; if (b?.path) args.end_frame = b.path; }
+    // 角色：视频里还不支持 @名字（上游：exit 29），改成参考图生视频并传角色 ID；提示词里去掉 @
+    const known = (typeof characters !== "undefined" ? characters : []).filter(c => c.id && c.name && prompt.includes("@" + c.name));
+    if (known.length) {
+      args.mode = "r2v";
+      args.reference_entities = known.map(c => c.id);
+      args.reference_entity_names = known.map(c => c.name);
+      args.prompt = known.reduce((p, c) => p.split("@" + c.name).join(c.name), prompt);
+      delete args.initial_frame; delete args.end_frame;
+      if (a?.path) args.reference_images = [a.path];
+      if (args.resolution && st.model !== "omni-1.2-flash") delete args.resolution;
+      return { kind: "video", args };
+    }
     if (st.mode === "r2v") { if (!a?.path) throw new Error("参考图生视频要至少一张参考图"); args.reference_images = [a.path]; }
     return { kind: "video", args };
   }

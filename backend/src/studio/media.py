@@ -210,6 +210,7 @@ class MediaLibrary:
                                 o.prompt AS prompt,
                                 o.prompt_redacted AS prompt_redacted,
                                 o.model AS op_model,
+                                o.flow_project_id AS project_id,
                                 ROW_NUMBER() OVER (
                                     PARTITION BY oa.asset_id
                                     ORDER BY o.started_at DESC, o.id DESC
@@ -230,7 +231,8 @@ class MediaLibrary:
                             lo.command,
                             lo.prompt,
                             lo.prompt_redacted,
-                            lo.op_model
+                            lo.op_model,
+                            lo.project_id
                         FROM assets a
                         JOIN active_files af ON af.asset_id = a.id AND af.rn = 1
                         LEFT JOIN latest_ops lo ON lo.asset_id = a.id AND lo.rn = 1
@@ -265,7 +267,8 @@ class MediaLibrary:
                             NULL AS command,
                             NULL AS prompt,
                             0 AS prompt_redacted,
-                            NULL AS op_model
+                            NULL AS op_model,
+                            NULL AS project_id
                         FROM assets a
                         JOIN active_files af ON af.asset_id = a.id AND af.rn = 1
                         {where_clause}
@@ -274,6 +277,10 @@ class MediaLibrary:
                     """
 
                 rows = conn.execute(sql, params).fetchall()
+                titles: dict[str, str] = {}
+                if "projects" in tables:
+                    titles = {str(r["flow_project_id"]): str(r["title"]) for r in conn.execute(
+                        "SELECT flow_project_id, title FROM projects WHERE title IS NOT NULL AND title != ''").fetchall()}
             finally:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
@@ -309,6 +316,8 @@ class MediaLibrary:
                     "duration_s": duration_s,
                     "operation_id": str(row["operation_id"]) if row["operation_id"] is not None else None,
                     "command": str(row["command"]) if row["command"] is not None else None,
+                    "project_id": str(row["project_id"]) if row["project_id"] else None,
+                    "project_title": titles.get(str(row["project_id"])) if row["project_id"] else None,
                 }
             )
         return self._with_derived(items, kind)

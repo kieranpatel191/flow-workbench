@@ -25,6 +25,7 @@ from sse_starlette.sse import EventSourceResponse
 from studio.engine import Engine, EngineError
 from studio.frames import FrameError, Frames
 from studio.media import MediaLibrary
+from studio.projects import ProjectsReader
 from studio.models import TERMINAL_STAGES, Event, TaskView
 from studio.policy import BudgetSettings, PaceSettings, PaceTier, Plan, Policy, Tier
 from studio.policy_store import PolicyStore
@@ -48,6 +49,11 @@ def gflow_db_path() -> Path:
     from gflow_cli.config import get_settings  # 只取路径，不做执行
 
     return get_settings().resolved_db_path()
+
+
+SYNC_TOOLS = {"gflow_upscale_video": "upscale", "gflow_character_create": "character"}
+SYNC_KINDS = ("upscale", "character")
+CHAR_CACHE_S = 300
 
 
 def _is_flow_refusal(error: Any) -> bool:
@@ -109,11 +115,12 @@ TOOLS = {
     "image": "gflow_generate_image",
     "extend": "gflow_extend_video",    # 排队执行，进度由 watch 跟
     "upscale": "gflow_upscale_video",  # 上游同步执行（没有 wait 参数），进度由这里自己报
+    "character": "gflow_character_create",  # 用本地图片建角色：同步执行；上游注明不生成、不扣点
 }
 
 
 class GenerateIn(BaseModel):
-    kind: Literal["video", "image", "extend", "upscale"] = "video"
+    kind: Literal["video", "image", "extend", "upscale", "character"] = "video"
     args: dict[str, Any] = Field(default_factory=dict, description="原样传给 gflow 的 MCP 工具参数")
     credits_est: int | None = Field(default=None, description="预估或已核价的点数；未知填 null")
 
@@ -249,6 +256,8 @@ class Studio:
         self.media = media or MediaLibrary(gflow_db_path(), thumbs_dir)
         self.quoter = quoter or Quoter()
         self.frames = Frames(studio_home() / "frames")
+        self.projects = ProjectsReader(gflow_db_path())
+        self._char_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self.start_engine = start_engine
         self._bg: set[asyncio.Task[Any]] = set()
         self._settled_tasks: set[str] = set()
@@ -319,7 +328,7 @@ class Studio:
     # ----- 工作台发起的生成 -----
     def submit(self, body: GenerateIn) -> Job:
         tool = TOOLS[body.kind]
-        args = dict(body.args) if body.kind == "upscale" else {**body.args, "wait": False}
+        args = dict(body.args) if body.kind in SYNC_KINDS else {**body.args, "wait": False}
         job = Job(id=uuid.uuid4().hex[:12], tool=tool, args=args, credits_est=body.credits_est,
                   undo_until=time.time() + UNDO_WINDOW_S)
         self.jobs[job.id] = job
@@ -382,7 +391,7 @@ class Studio:
             return
         # 4) 交给 gflow
         job.state = "dispatching"
-        if job.tool == "gflow_upscale_video":
+        if job.tool in SYNC_TOOLS:
             await self._run_sync_tool(job)
             return
         try:
@@ -402,9 +411,10 @@ class Studio:
 
     async def _run_sync_tool(self, job: Job) -> None:
         """超分这类上游同步执行的工具：不进 gflow 队列，这里自己报阶段，并按同一套规则记账。"""
-        tid = "up:" + job.id
+        kind = SYNC_TOOLS[job.tool]
+        tid = kind[:2] + ":" + job.id
         job.task_id, job.state = tid, "dispatched"
-        base = {"id": tid, "source": "app", "kind": "upscale", "raw_status": "sync",
+        base = {"id": tid, "source": "app", "kind": kind, "raw_status": "sync",
                 "created_at": now_iso(), "profile": "default", "model": None, "prompt_preview": None,
                 "media_ids": [], "error": None}
         self.emit("job.dispatched", job.id, task_id=tid)
@@ -425,6 +435,8 @@ class Studio:
         ev = Event(type="task.stage", at=now_iso(), task_id=tid, data={"from": "generating", "to": task["stage"], "task": task})
         self.hub.publish(ev)
         self.on_task_event(ev)
+        if kind == "character" and task["stage"] == "done":
+            self._char_cache.pop(str(job.args.get("project")), None)   # 新角色要马上出现在列表里
 
     # ----- 快照 -----
     def state(self) -> dict[str, Any]:
@@ -595,6 +607,30 @@ def create_app(studio: Studio | None = None) -> FastAPI:
         except FrameError as e:
             raise HTTPException(422, str(e)) from None
         return {"path": str(out), "url": f"/api/frames/{out.name}", "at": at}
+
+    @app.get("/api/projects")
+    async def projects() -> list[dict[str, Any]]:
+        return s.projects.list()
+
+    @app.get("/api/characters")
+    async def characters(project: str, refresh: bool = False) -> dict[str, Any]:
+        """项目里的角色（上游读取不扣点，但会驱动浏览器），缓存 5 分钟。"""
+        hit = s._char_cache.get(project)
+        if hit and not refresh and time.time() - hit[0] < CHAR_CACHE_S:
+            return {**hit[1], "cached": True}
+        try:
+            res = await s.engine.call("gflow_character_list", {"project": project}, timeout=300)
+        except EngineError as e:
+            return {"items": [], "error": {"type": "engine-error", "detail": str(e)[:200]}}
+        data = res.data if isinstance(res.data, dict) else {}
+        if not res.ok or data.get("status") not in (None, "ok"):
+            err = data.get("error") if isinstance(data.get("error"), dict) else {"type": "gflow-error", "detail": res.text[:200]}
+            return {"items": [], "error": {"type": err.get("type"), "detail": err.get("detail")}}
+        items = [{"id": c.get("entity_id"), "name": c.get("display_name") or c.get("name"), "voice": c.get("voice"),
+                  "thumbnail_media_id": c.get("thumbnail_media_id"), "raw": c} for c in data.get("characters", [])]
+        out = {"items": items}
+        s._char_cache[project] = (time.time(), out)
+        return out
 
     @app.get("/api/frames/{name}")
     async def frame_file(name: str) -> FileResponse:
