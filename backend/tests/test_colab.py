@@ -113,3 +113,39 @@ async def test_studio_runs_colab_job_without_flow_gates(tmp_path, monkeypatch):
     assert stages[0] == "preparing" and stages[-1] == "done"
     assert (tmp_path / "dl" / "colab" / "m1_1080p.mp4").is_file()
     assert pol.today_spent() == 0
+
+
+async def test_new_retries_on_transient_failure(tmp_path, src):
+    class Flaky(FakeColab):
+        def __init__(self):
+            super().__init__()
+            self.new_calls = 0
+
+        async def __call__(self, *args, timeout=0):
+            if args[1] == "new":
+                self.new_calls += 1
+                self.calls.append(list(args[1:]))
+                if self.new_calls == 1:
+                    return 1, "", "ColabRequestError: Failed to issue request POST .../assign: Service Unavailable"
+                return 0, "", ""
+            return await super().__call__(*args, timeout=timeout)
+
+    fake = Flaky()
+    stages = []
+    res = await ColabUpscaler(run=fake, binary="colab", retry_waits=(0,)).upscale(src, tmp_path / "o.mp4", on_stage=lambda s, d: stages.append(d.get("step")))
+    assert fake.new_calls == 2 and res.height == 1080
+    assert any("再试" in (s or "") for s in stages)
+
+
+async def test_new_does_not_retry_on_real_errors(tmp_path, src):
+    class Denied(FakeColab):
+        async def __call__(self, *args, timeout=0):
+            if args[1] == "new":
+                self.calls.append(list(args[1:]))
+                return 1, "", "PermissionDenied: L4 needs Colab Pro"
+            return await super().__call__(*args, timeout=timeout)
+
+    fake = Denied()
+    with pytest.raises(ColabError, match="Colab Pro"):
+        await ColabUpscaler(run=fake, binary="colab", retry_waits=(0,)).upscale(src, tmp_path / "o.mp4")
+    assert [c[0] for c in fake.calls].count("new") == 1

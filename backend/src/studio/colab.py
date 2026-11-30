@@ -67,9 +67,10 @@ class UpscaleResult:
 
 
 class ColabUpscaler:
-    def __init__(self, run: RunFn = _run, binary: str | None = None) -> None:
+    def __init__(self, run: RunFn = _run, binary: str | None = None, retry_waits: tuple[float, ...] = (20, 40)) -> None:
         self._run = run
         self._bin = binary or colab_bin() or "colab"
+        self.retry_waits = retry_waits
 
     async def _colab(self, *args: str, timeout: float = 600) -> str:
         code, out, err = await self._run(self._bin, *args, timeout=timeout)
@@ -94,7 +95,18 @@ class ColabUpscaler:
         name = "fs-" + uuid.uuid4().hex[:8]
         cu_before = await self._safe_balance()
         on_stage("preparing", {"step": f"开一台 {gpu} 机器"})
-        await self._colab("new", "-s", name, "--gpu", gpu, timeout=600)
+        # Colab 申请显卡偶尔临时失败（实测第一次 Service Unavailable，紧接着再申请就成功）：等一会儿再试，最多三次
+        for attempt, wait in enumerate(self.retry_waits + (None,)):
+            try:
+                await self._colab("new", "-s", name, "--gpu", gpu, timeout=600)
+                break
+            except ColabAuthError:
+                raise
+            except ColabError as e:
+                if wait is None or not _transient(str(e)):
+                    raise
+                on_stage("preparing", {"step": f"Colab 暂时没分到 {gpu}，{wait} 秒后再试（第 {attempt + 2} 次）"})
+                await asyncio.sleep(wait)
         try:
             on_stage("preparing", {"step": "上传原片和脚本"})
             await self._colab("upload", "-s", name, str(src), "/content/in" + src.suffix, timeout=600)
@@ -137,6 +149,11 @@ class ColabUpscaler:
             raise
         except ColabError:
             return None
+
+
+def _transient(msg: str) -> bool:
+    m = msg.lower()
+    return any(k in m for k in ("service unavailable", "servic", "503", "502", "timed out", "temporarily", "failed to issue request"))
 
 
 def _last_json(text: str) -> dict:
