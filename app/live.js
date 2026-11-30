@@ -108,18 +108,6 @@
       if (stage !== "done") t.notes.push({ at: t.reached, c: stage === "cancelled" ? "info" : "bad", k: stage === "cancelled" ? "cancelled" : "failed",
         text: stage === "cancelled" ? "提交前取消，没有扣点。" : `${ZH[stage]}。${extra?.error?.detail || extra?.error?.type || ""}${extra?.may_have_spent === false ? " 没有扣点。" : extra?.may_have_spent ? " 可能已扣点，不会自动重新提交。" : ""}` });
       if (stage === "done" && prev && prev !== "done") { onDone(t); }   // 只在亲眼看到完成时才飞入、震动
-      // 超分：Flow 对这条不提供所要的清晰度时，改用它提供的最高免费档（720p / 1080p 实测不扣积分；4K 要钱，不自动）
-      if (stage === "failed" && t.upscale && !t.upscale.retried) {
-        const m = /lists ([0-9a-z, ]+)/i.exec(extra?.error?.detail || "");
-        const offered = m ? m[1].split(/[, ]+/).map(x => x.trim().toLowerCase()) : [];
-        const best = ["1080p", "720p"].find(x => offered.includes(x) && x !== t.upscale.scale);
-        if (best) {
-          t.notes.push({ at: t.reached, c: "info", k: "cancelled", text: `Flow 对这条只提供到 ${best}，已自动改为 ${best} 超分（不扣积分）。` });
-          log("app", `超分：Flow 只提供 ${offered.join(" / ")}，改用 ${best}`, "warn");
-          startJob({ kind: "upscale", args: { media_id: t.upscale.media_id, scale: best } }, `超分 ${best} · ${t.upscale.title}`, 0, `gflow video upscale ${t.upscale.media_id} --scale ${best}`)
-            .then(nt => { if (nt) nt.upscale = { ...t.upscale, scale: best, retried: true }; });
-        }
-      }
     }
     if (prev !== stage) log(t.src, `#${shortId(t)} ${ZH[prev] || "新任务"} → ${ZH[stage] || stage}`, stage === "done" ? "ok" : ["failed", "unknown"].includes(stage) ? "bad" : "");
     t.pending = false; paint(t); feedSummary(); renderMini();
@@ -361,31 +349,9 @@
       const cp = $("#copyDet"); if (cp) cp.onclick = () => { navigator.clipboard?.writeText(upCmd); toast("命令已复制"); };
     }
     if (act("ext")) { act("ext").querySelector("span").textContent = "接着拍 3–10 秒，先核价"; act("ext").onclick = () => setExtend(it); }
-    if (act("up1080")) {
-      const extra = Math.max(0, (it.d || 0) - 10);
-      act("up1080").querySelector("span").textContent = extra ? `超出 10 秒的部分约 ${extra} 点` : "10 秒以内不扣积分";
-      act("up1080").onclick = async () => {
-        const t = await startJob({ kind: "upscale", args: { media_id: it.flowId, scale: "1080p" } }, `超分 1080p · ${it.t.slice(0, 10)}`, extra, `gflow video upscale ${it.flowId} --scale 1080p`);
-        if (t) t.upscale = { media_id: it.flowId, scale: "1080p", title: it.t.slice(0, 10) };
-      };
-    }
+    act("up1080")?.remove();   // 不做超分：需要 720p 就直接生成 720p
     if (act("finder")) { act("finder").querySelector("span").textContent = it.path ? it.path.split("/").slice(-2).join("/") : "原文件"; act("finder").onclick = () => { navigator.clipboard?.writeText(it.path || ""); toast("文件路径已复制（打包成 Mac 应用后改为直接在访达中显示）"); }; }
     if (act("first")) act("first").onclick = () => setWell("a", it, null, act("first"));
-    // Colab 放大到 1080p：原片、Flow 超分版都可以；成片按原片的媒体 ID 命名，自动挂回原片
-    if (it.d && (it.variant || it.res !== "1080p")) {
-      const parent = it.variant ? items.find(x => x.mediaId === it.parentId) : it;
-      const b = document.createElement("button"); b.className = "act"; b.dataset.a = "colab";
-      b.innerHTML = `<svg viewBox="0 0 18 18"><path d="M3 15V9M9 15V5M15 15V3"/><circle cx="15" cy="3" r="1.5"/></svg><b>Colab 放大到 1080p</b><span>Real-ESRGAN · 用少量 Colab 算力</span>`;
-      b.onclick = async () => {
-        b.querySelector("span").textContent = "检查 Colab 授权…";
-        let st_ = {}; try { st_ = await call("/api/colab/status"); } catch (e) {}
-        if (!st_.installed || st_.authorized === false) { b.querySelector("span").textContent = "Colab 还没授权"; return toast(st_.hint || "Colab 还没准备好"); }
-        b.querySelector("span").textContent = st_.balance != null ? `余额 ${st_.balance} 个算力单位` : "已授权";
-        await startJob({ kind: "colab", args: { asset_id: it.mediaId, media_id: parent?.flowId || it.flowId, height: 1080 } },
-          `Colab 1080p · ${it.t.slice(0, 10)}${it.variant ? "（" + it.variant + " 版）" : ""}`, 0, `Colab L4 · Real-ESRGAN realesr-general-x4v3 → 1080p`);
-      };
-      $("#det .acts").append(b);
-    }
   };
   async function loadMedia(born) {
     try {
@@ -425,8 +391,38 @@
     if (from && !reduce) setTimeout(finalize, 720); else finalize();
   };
 
+  // ---------- 打磨：正式界面只露出真能用的东西 ----------
+  // 默认直接生成 720p（原生画质；不做超分）。出片后超分这一行收起，也不计入预估
+  st.up = "none";
+  st.res = "720p";
+  const _renderQ = renderQ;
+  renderQ = function () { _renderQ(); $("#upSeg")?.closest(".rowf")?.remove(); renderSumQ(); };
+  const _renderSumQ = renderSumQ;
+  renderSumQ = function () { _renderSumQ(); const s = $("#sumQ"); if (s) s.innerHTML = s.innerHTML.replace(/出片后 [^·<]+· /, ""); };
+  sync();   // 设计稿在本文件加载前已画过一次，按新规则重画
+  // 侧栏：分镜、角色、收藏、项目、试装新版都还没接真实功能，先不显示
+  ["#navStory"].forEach(sel => { const el = $(sel); if (el) el.hidden = true; });
+  $$(".nv").forEach(n => { const t = n.textContent.trim(); if (/^(角色|收藏)/.test(t)) n.hidden = true; });
+  $$(".grp").forEach(g => { if (g.querySelector(".nv[data-proj='p1']")) g.hidden = true; });
+  const engUp = $("#engUp"); if (engUp) engUp.hidden = true;
+  const engRow = $("#engVer")?.closest(".gate")?.querySelector("small"); if (engRow) engRow.textContent = "工作台正在使用";
+  const lh = $(".logd .lh span"); if (lh) lh.innerHTML = "和终端里 <code>studio watch</code> 的输出一致";
+  // 入口：按近期任务统计，不写死「在线」
+  function renderSources() {
+    const n = { term: 0, mcp: 0, app: 0 }; tasks.forEach(t => { if (t.live && n[t.src] != null) n[t.src]++; });
+    const rows = $$(".nv .live"); const keys = ["term", "mcp", "mcp"];
+    rows.forEach((el, i) => { const c = n[keys[i]]; el.classList.toggle("idle", !c); el.innerHTML = `<i></i>${c ? "近期 " + c + " 个" : "暂无"}`; });
+    if (rows[2]) rows[2].closest(".nv").hidden = true;   // MCP 统计不分 Claude / Antigravity，合成一行
+    const mcpRow = rows[1]?.closest(".nv"); if (mcpRow) mcpRow.childNodes.forEach(nd => { if (nd.nodeType === 3 && nd.textContent.trim()) nd.textContent = "Agent（MCP）"; });
+  }
+  setInterval(renderSources, 3000);
+  // 命令面板：只留真实操作
+  const keep = new Set(["生成", "撤回刚提交的任务", "核价，不花积分", "文生视频", "图生视频", "生图", "查看积分余额", "禁止 Agent 花积分", "显示事件日志", "复制等价命令"]);
+  for (let i = CMDS.length - 1; i >= 0; i--) if (!keep.has(CMDS[i].n)) CMDS.splice(i, 1);
+  const bal = CMDS.find(c => c.n === "查看积分余额"); if (bal) bal.f = async () => { await loadCredits(true); toast("余额 " + nf(balance) + " 点，刚读取"); };
+  CMDS.push({ n: "延长选中的视频", c: "gflow video extend <media-id>", k: "", f: () => { const b = $('#det .act[data-a="ext"]'); b ? b.click() : toast("先在作品里选中一条原片视频"); } });
+
   // ---------- 开场 ----------
-  $$(".grp").forEach(g => { if (g.querySelector(".nv[data-proj='p1']")) g.hidden = true; });   // 项目分组：第二段后半接入
   clearWell("a");
   refreshState(); loadCredits(false); loadMedia(false);
   call("/api/state").then(s => {

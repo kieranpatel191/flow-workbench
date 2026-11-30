@@ -23,7 +23,6 @@ from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from studio.engine import Engine, EngineError
-from studio.colab import ColabAuthError, ColabError, ColabUpscaler, colab_bin
 from studio.frames import FrameError, Frames
 from studio.media import MediaLibrary
 from studio.models import TERMINAL_STAGES, Event, TaskView
@@ -110,12 +109,11 @@ TOOLS = {
     "image": "gflow_generate_image",
     "extend": "gflow_extend_video",    # 排队执行，进度由 watch 跟
     "upscale": "gflow_upscale_video",  # 上游同步执行（没有 wait 参数），进度由这里自己报
-    "colab": "colab",                  # Colab GPU 放大：不碰 Flow，不过节奏和积分闸；花的是 Colab 算力
 }
 
 
 class GenerateIn(BaseModel):
-    kind: Literal["video", "image", "extend", "upscale", "colab"] = "video"
+    kind: Literal["video", "image", "extend", "upscale"] = "video"
     args: dict[str, Any] = Field(default_factory=dict, description="原样传给 gflow 的 MCP 工具参数")
     credits_est: int | None = Field(default=None, description="预估或已核价的点数；未知填 null")
 
@@ -251,7 +249,6 @@ class Studio:
         self.media = media or MediaLibrary(gflow_db_path(), thumbs_dir)
         self.quoter = quoter or Quoter()
         self.frames = Frames(studio_home() / "frames")
-        self.colab = ColabUpscaler()
         self.start_engine = start_engine
         self._bg: set[asyncio.Task[Any]] = set()
         self._settled_tasks: set[str] = set()
@@ -322,7 +319,7 @@ class Studio:
     # ----- 工作台发起的生成 -----
     def submit(self, body: GenerateIn) -> Job:
         tool = TOOLS[body.kind]
-        args = dict(body.args) if body.kind in ("upscale", "colab") else {**body.args, "wait": False}
+        args = dict(body.args) if body.kind == "upscale" else {**body.args, "wait": False}
         job = Job(id=uuid.uuid4().hex[:12], tool=tool, args=args, credits_est=body.credits_est,
                   undo_until=time.time() + UNDO_WINDOW_S)
         self.jobs[job.id] = job
@@ -352,9 +349,6 @@ class Studio:
         # 1) 撤回窗口
         await asyncio.sleep(max(0.0, job.undo_until - time.time()))
         if job.state == "undone":
-            return
-        if job.tool == "colab":           # 不碰 Flow：跳过积分与节奏两道闸
-            await self._run_colab(job)
             return
         # 2) 预算与批准（在途的点数算进去，防止几个请求一起把每日上限冲破）
         d = self.policy.check_spend("app", job.credits_est, committed=self.committed(exclude=job.id))
@@ -431,41 +425,6 @@ class Studio:
         ev = Event(type="task.stage", at=now_iso(), task_id=tid, data={"from": "generating", "to": task["stage"], "task": task})
         self.hub.publish(ev)
         self.on_task_event(ev)
-
-    async def _run_colab(self, job: Job) -> None:
-        """Colab GPU 放大：开机、上传、放大、下载、关机，阶段与结果都按任务事件推给界面。"""
-        tid = "cb:" + job.id
-        job.task_id, job.state = tid, "dispatched"
-        a = job.args
-        height = int(a.get("height", 1080))
-        base = {"id": tid, "source": "app", "kind": "colab", "raw_status": "colab", "created_at": now_iso(),
-                "profile": "default", "model": "Real-ESRGAN", "prompt_preview": None, "media_ids": [], "error": None,
-                "may_have_spent": False}
-        stage_box = {"stage": "queued"}
-
-        def publish(stage: str, extra: dict[str, Any]) -> None:
-            task = {**base, "stage": stage, "updated_at": now_iso(), **extra}
-            self.hub.publish(Event(type="task.stage", at=now_iso(), task_id=tid,
-                                   data={"from": stage_box["stage"], "to": stage, "task": task}))
-            stage_box["stage"] = stage
-
-        self.emit("job.dispatched", job.id, task_id=tid)
-        src = self.media.file_path(str(a.get("asset_id", "")))
-        out_root = getattr(self.media, "_out_dir", None) or (studio_home() / "colab")
-        dst = Path(out_root) / "colab" / f"{a.get('media_id') or job.id}_{height}p.mp4"
-        try:
-            if src is None:
-                raise ColabError("找不到这条作品的本地文件")
-            res = await self.colab.upscale(
-                src, dst, height=height, gpu=str(a.get("gpu", "L4")), fake=bool(a.get("fake", False)),
-                on_stage=lambda st_, d: publish("preparing" if st_ == "preparing" else "generating", {"step": d.get("step")}),
-            )
-            publish("done", {"step": f"{res.width}×{res.height} · {res.duration:.1f} 秒 · 放大用了 {res.seconds:.0f} 秒"
-                                     + (f" · 用了 {res.cu_used} 个算力单位" if res.cu_used is not None else ""),
-                             "result": {"path": str(res.path), "cu_used": res.cu_used, "model": res.model}})
-        except ColabError as e:
-            publish("failed", {"error": {"type": "colab-auth" if isinstance(e, ColabAuthError) else "colab-error",
-                                         "detail": str(e)[:300]}})
 
     # ----- 快照 -----
     def state(self) -> dict[str, Any]:
@@ -636,19 +595,6 @@ def create_app(studio: Studio | None = None) -> FastAPI:
         except FrameError as e:
             raise HTTPException(422, str(e)) from None
         return {"path": str(out), "url": f"/api/frames/{out.name}", "at": at}
-
-    @app.get("/api/colab/status")
-    async def colab_status() -> dict[str, Any]:
-        """Colab 是否装好、是否授权、算力余额。没授权时给出要做的一步。"""
-        if not colab_bin():
-            return {"installed": False, "authorized": False, "hint": "先安装：uv tool install google-colab-cli"}
-        try:
-            bal = await s.colab.balance()
-            return {"installed": True, "authorized": True, "balance": bal}
-        except ColabAuthError as e:
-            return {"installed": True, "authorized": False, "hint": str(e)}
-        except ColabError as e:
-            return {"installed": True, "authorized": None, "hint": str(e)[:200]}
 
     @app.get("/api/frames/{name}")
     async def frame_file(name: str) -> FileResponse:
