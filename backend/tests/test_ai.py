@@ -289,3 +289,14 @@ def test_attachment_outside_studio_home_is_refused(client, tmp_path):
     secret.write_bytes(b"x")
     r = c.post("/api/ai/chat", json={"text": "看看", "attachments": [{"kind": "path", "path": str(secret)}]})
     assert r.status_code == 400
+
+
+def test_error_text_drops_node_noise_and_explains_login():
+    from studio.ai.drivers import _clean_err
+    raw = ("(node:123) ExperimentalWarning: EnvHttpProxyAgent is experimental\n"
+           "(Use `node-harness --trace-warnings ...` to show where the warning was created)\n"
+           "dsh: MISSING_CREDENTIAL: llm-deepseek: no API key configured\n")
+    msg = _clean_err(raw)
+    assert "trace-warnings" not in msg and "ExperimentalWarning" not in msg
+    assert msg.startswith("还没登录或没配置密钥") and "MISSING_CREDENTIAL" in msg
+    assert _clean_err("boom: disk full") == "boom: disk full"

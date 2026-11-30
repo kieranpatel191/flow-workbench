@@ -190,13 +190,18 @@ def register(app: FastAPI, s: Any, home: Path) -> None:
             yield {"event": "session", "data": json.dumps({"id": sess["id"], "title": sess["title"], "user": user_msg,
                                                            "agent": reply["agent"]}, ensure_ascii=False)}
             ended = False
+            think_t: list[float] = []   # [开始思考, 开始写正文]
             try:
                 async for ev in drivers.run(route, turn):
                     t = ev["t"]
                     if t == "text":
                         reply["content"] += ev["d"]
+                        if len(think_t) == 1:
+                            think_t.append(time.time())
                     elif t == "think":
                         reply["think"] += ev["d"]
+                        if not think_t:
+                            think_t.append(time.time())
                     elif t == "tool":
                         old = next((x for x in reply["tools"] if x["id"] == ev["id"]), None)
                         if old:
@@ -210,6 +215,8 @@ def register(app: FastAPI, s: Any, home: Path) -> None:
                     yield {"event": "ai", "data": json.dumps(ev, ensure_ascii=False)}
             finally:
                 reply["ms"] = int((time.time() - t0) * 1000)
+                if think_t:
+                    reply["thinkSec"] = max(1, round((think_t[1] if len(think_t) > 1 else time.time()) - think_t[0]))
                 if not ended:
                     reply["stopped"] = True
                 if reply["content"] or reply.get("error") or reply["tools"] or reply.get("stopped"):

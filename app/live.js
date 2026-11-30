@@ -228,7 +228,8 @@
       if (req.args?.prompt) pushHistory(req.args.prompt);
       const t = liveTask({ id: "j" + job.id, src: "app", label, creditsShow: c == null ? "待核价" : c ? c + " 点" : "0 点", pending: true, pendLeft: 3, jobId: job.id,
         kindGroup: req.kind === "image" ? "image" : req.kind === "upscale" ? "upscale" : "video", res: req.args?.resolution || "", cmd, req, costEst: c });
-      byJob.set(job.id, t); openId = t.id; showR(true); setRP("act"); renderFeed(); pendingT = t;
+      byJob.set(job.id, t); openId = t.id; showR(true); if (!window.FS?.keepPane) setRP("act"); renderFeed(); pendingT = t;
+      window.FS?.onJob?.(t);   // 导演助手：卡片上跟进这条任务的进度
       const ring = $(`#feed [data-id="${t.id}"] .undo-pill circle`); requestAnimationFrame(() => { if (ring) ring.style.strokeDashoffset = "44"; });
       t.timer = setInterval(() => { t.pendLeft = Math.max(0, t.pendLeft - 1); const ul = $(`#feed [data-id="${t.id}"] .ul`); if (ul) ul.textContent = t.pendLeft + " 秒后进入队列"; paint(t); if (!t.pendLeft) clearInterval(t.timer); }, 1000);
       log("app", `#${job.id.slice(0, 6)} 已排定，3 秒后进入队列（⌘Z 撤回）`);
@@ -433,6 +434,14 @@
       navigator.clipboard?.writeText(it.path); toast("文件路径已复制（在 Mac 应用里会直接在访达中显示）");
     }; }
     if (act("first")) act("first").onclick = () => setWell("a", it, null, act("first"));
+    if (window.FSA && it.mediaId && !it.variant && !$("#det .ai-acts")) {
+      const box = document.createElement("div"); box.className = "ai-acts";
+      box.innerHTML = it.d
+        ? `<button class="btn" data-x="review">✦ 让助手看片点评</button><button class="btn" data-x="next">✦ 写下一镜</button>`
+        : `<button class="btn" data-x="i2v">✦ 用这张图写一镜</button>`;
+      box.querySelectorAll("button").forEach(b => b.onclick = () => window.FSA[{ review: "review", next: "nextShot", i2v: "fromImage" }[b.dataset.x]](it));
+      const anchor = $("#det .acts"); anchor ? anchor.after(box) : $("#det").append(box);
+    }
   };
   async function loadMedia(born) {
     try {
@@ -491,7 +500,8 @@
   $$(".nv").forEach(n => { const t = n.textContent.trim(); if (/^(角色|收藏)/.test(t)) n.hidden = true; });
   $$(".grp").forEach(g => { if (g.querySelector(".nv[data-proj='p1']")) g.hidden = true; });
   const engUp = $("#engUp"); if (engUp) engUp.hidden = true;
-  const demoBtn = $("#demoBtn"); if (demoBtn) demoBtn.hidden = true;   // 「演示分支」只在 ?demo 里有意义
+  const demoBtn = $("#demoBtn"); if (demoBtn) demoBtn.hidden = true;
+  const sbTitle = $(".sb-h h2"); if (sbTitle) sbTitle.textContent = "分镜";   // 设计稿里是示例片名   // 「演示分支」只在 ?demo 里有意义
   const engRow = $("#engVer")?.closest(".gate")?.querySelector("small"); if (engRow) engRow.textContent = "工作台正在使用";
   const lh = $(".logd .lh span"); if (lh) lh.innerHTML = "和终端里 <code>studio watch</code> 的输出一致";
   // 入口：按近期任务统计，不写死「在线」
@@ -616,7 +626,8 @@
     const el = $(`#feed [data-id="${t.id}"] .tc-b > div`); if (!el || el.querySelector(".next-shot")) return;
     const it = () => items.find(x => !x.variant && t.mediaIds.includes(x.flowId));
     const bar = document.createElement("div"); bar.className = "tc-foot next-shot";
-    bar.innerHTML = `<button class="btn pri" data-a="next">接着拍下一镜</button><button class="btn" data-a="show">在作品里看</button>`;
+    bar.innerHTML = `<button class="btn pri" data-a="next">接着拍下一镜</button><button class="btn" data-a="show">在作品里看</button><button class="btn" data-a="review" title="把这条成片抽 3 帧交给导演助手点评">✦ 让助手看片</button>`;
+    bar.querySelector('[data-a="review"]').onclick = e => { e.stopPropagation(); const x = it(); if (!x) return toast("还没在媒体库里找到这条成片，稍等几秒再点"); window.FSA?.review(x); };
     bar.querySelector('[data-a="next"]').onclick = async e => {
       e.stopPropagation(); const x = it(); if (!x) return toast("还没在媒体库里找到这条成片，稍等几秒再点");
       setView("create"); await setWell("a", x, "末帧", e.currentTarget);
@@ -849,6 +860,7 @@
   window.addEventListener("drop", e => {
     if (!hasFiles(e)) return;
     e.preventDefault(); e.stopPropagation(); endDrag();
+    if (window.FSA && e.target.closest?.("#paneAI")) return window.FSA.dropFiles(e.dataTransfer.files);
     const k = e.target.closest?.("#wB") && !$("#wB").hidden ? "b" : "a";
     dropFiles(e.dataTransfer.files, k);
   }, true);
@@ -956,6 +968,12 @@
   const _cmpClose = cmpClose;
   cmpClose = function () { $$("#cmpGrid video").forEach(v => v.pause()); _cmpClose(); };
   $("#cmpX").onclick = () => cmpClose();
+
+  // ---------- 给导演助手（assistant.js）用的接口 ----------
+  window.FS = {
+    call, post, startJob, setWell, setExtend, loadMedia, refreshState, toastAct, kindLabel, fmtSec, store, shotCost, renderStory,
+    S: () => S, characters: () => characters, refreshChars,
+  };
 
   // ---------- 开场 ----------
   loadProjects().then(refreshChars);

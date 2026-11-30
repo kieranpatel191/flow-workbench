@@ -1,6 +1,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Flow 工作台</title>
+<link rel="stylesheet" href="/app/assistant.css">
 <meta name="claude:viewport-fit-sides" content="cover">
 <style>
 /* 布局：竖向工作台。左侧栏（可折叠分组）/ 中间：创作卡在上、媒体库在下、日志抽屉在底 / 右侧：实时活动（竖向状态机）与详情两页 */
@@ -765,7 +766,7 @@ td.c,th.c{text-align:center;white-space:nowrap}
       <div class="rp-mini" id="rpMini"></div>
       <div class="rp-in">
       <div class="rp-h">
-        <div class="seg" id="rpSeg"><span class="thumb"></span><button class="on" data-v="act">实时活动</button><button data-v="det">详情</button></div>
+        <div class="seg" id="rpSeg"><span class="thumb"></span><button class="on" data-v="act">实时活动</button><button data-v="det">详情</button><button data-v="ai" title="导演助手  ⌘J"><span class="ai-spark">✦</span> 助手</button></div>
       </div>
       <div class="rp-body">
         <div class="pane" id="paneAct">
@@ -773,6 +774,7 @@ td.c,th.c{text-align:center;white-space:nowrap}
           <div class="feed" id="feed"><div class="empty" id="feedEmpty">终端、Agent 或这里发起的生成，都会出现在这里。</div></div>
         </div>
         <div class="pane" id="paneDet" hidden><div class="dt" id="det"></div></div>
+        <div class="pane ai" id="paneAI" hidden></div>
       </div>
     </div></aside>
 
@@ -789,6 +791,7 @@ td.c,th.c{text-align:center;white-space:nowrap}
           <button data-t="general"><svg viewBox="0 0 22 22"><circle cx="11" cy="11" r="3"/><path d="M11 2.5v2.5M11 17v2.5M2.5 11H5M17 11h2.5M5 5l1.8 1.8M15.2 15.2L17 17M5 17l1.8-1.8M15.2 6.8L17 5"/></svg>通用</button>
           <button data-t="pace" class="on"><svg viewBox="0 0 22 22"><circle cx="11" cy="12" r="7.5"/><path d="M11 7.5V12l3 2M9 2.5h4"/></svg>节奏与风控</button>
           <button data-t="credit"><svg viewBox="0 0 22 22"><circle cx="11" cy="11" r="7.5"/><path d="M8.5 9.2c0-1.2 1.1-2 2.5-2s2.5.8 2.5 2-1.1 1.6-2.5 1.8-2.5.6-2.5 1.8 1.1 2 2.5 2 2.5-.8 2.5-2M11 5.5v1.7M11 14.8v1.7"/></svg>积分与会员</button>
+          <button data-t="ai"><svg viewBox="0 0 22 22"><path d="M11 2.8l1.9 5.3 5.3 1.9-5.3 1.9-1.9 5.3-1.9-5.3L3.8 10l5.3-1.9z"/><path d="M17.2 14.6l.8 2.1 2.1.8-2.1.8-.8 2.1-.8-2.1-2.1-.8 2.1-.8z"/></svg>AI 助手</button>
           <button data-t="engine"><svg viewBox="0 0 22 22"><rect x="4" y="4" width="14" height="14" rx="3"/><path d="M8 11h6M11 8v6"/></svg>引擎</button>
         </div></div>
       <div class="pf-body" id="pfBody"></div>
@@ -1018,7 +1021,7 @@ $$(".grp-h").forEach(h=>h.onclick=()=>{const g=h.parentElement;g.classList.toggl
 
 /* ---------- 选择、详情、速览 ---------- */
 let sel=null;
-function setRP(v){const seg=$("#rpSeg");seg.querySelectorAll("button").forEach(b=>b.classList.toggle("on",b.dataset.v===v));seg._place();$("#paneAct").hidden=v!=="act";$("#paneDet").hidden=v!=="det"}
+function setRP(v){const seg=$("#rpSeg");seg.querySelectorAll("button").forEach(b=>b.classList.toggle("on",b.dataset.v===v));seg._place();$("#paneAct").hidden=v!=="act";$("#paneDet").hidden=v!=="det";const ai=$("#paneAI");if(ai)ai.hidden=v!=="ai";$(".rp-body").classList.toggle("ai-on",v==="ai");if(window.onRP)window.onRP(v)}
 segInit($("#rpSeg"),v=>setRP(v));
 function select(b,keepPane){$$(".tile.sel").forEach(x=>x.classList.remove("sel"));sel=b;b.classList.add("sel");renderDet(b._it);if(!keepPane){showR(true);setRP("det")}}
 function cmdFor(it){const p=it.p.replace(/"/g,'\\"');return it.d?`gflow video ${it.src==="term"?"t2v":"i2v"} "${p}"${it.src==="term"?"":" --initial-frame 首帧.png"} --model omni-1.2-flash --duration ${it.d} --resolution ${it.res} --json`:`gflow image t2i "${p}" --aspect 16:9 --json`}
@@ -1673,3 +1676,4 @@ setTimeout(askApproval,10000);
 }
 </script>
 <script src="/app/live.js"></script>
+<script src="/app/assistant.js"></script>

@@ -104,10 +104,17 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 NOISE = ("(node:", "(Use `node --trace-warnings", "dsh: all_proxy names a SOCKS proxy", "Reading additional input from stdin")
 
 
+NOISE_RE = re.compile(r"trace-warnings|ExperimentalWarning|EnvHttpProxyAgent|DeprecationWarning|^\(node:|^\(Use `", re.I)
+AUTH_RE = re.compile(r"MISSING_CREDENTIAL|no api key|api key (?:is )?(?:missing|not set)|not logged in|please (?:run )?/?login|unauthori[sz]ed|401|auth(?:entication)? (?:required|failed)", re.I)
+
+
 def _clean_err(s: str) -> str:
     lines = [ANSI.sub("", ln).strip() for ln in s.splitlines()]
-    lines = [ln for ln in lines if ln and not ln.startswith(NOISE)]
-    return " ".join(lines)[-300:]
+    lines = [ln for ln in lines if ln and not ln.startswith(NOISE) and not NOISE_RE.search(ln)]
+    text = " ".join(lines[-3:])[-300:]
+    if AUTH_RE.search(text):
+        return f"还没登录或没配置密钥（{text[-120:]}）。先在终端里按这个工具的说明登录一次，再回来点「测试」"
+    return text
 
 
 async def _spawn(bin_path: Path, args: list[str], cwd: Path, stdin: bool,
