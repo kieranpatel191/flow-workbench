@@ -601,6 +601,11 @@ def create_app(studio: Studio | None = None) -> FastAPI:
     app.state.studio = s
     app.add_middleware(LocalOnly)
 
+    # 导演助手：本机 ACP / CLI 智能体与模型 API（移植自 sdown）
+    from studio.ai.routes import register as register_ai
+
+    register_ai(app, s, studio_home())
+
     # 界面：仓库里的 app/ 目录（可用 FLOW_STUDIO_APP_DIR 改）。打开 http://127.0.0.1:8780/ 就是工作台
     app_dir = Path(os.environ.get("FLOW_STUDIO_APP_DIR", Path(__file__).resolve().parents[3] / "app"))
     if (app_dir / "index.html").exists():
