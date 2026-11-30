@@ -98,6 +98,7 @@ async def test_agent_under_threshold_is_dispatched_with_quote_and_cap(env):
     assert tool == "gflow_generate_video" and args["max_credits"] == 4  # Flow 报价更高就不提交
     job = s.jobs[j["job_id"]]
     assert job.source == "mcp" and job.task_id not in s.app_ids        # 不算成工作台自己的任务
+    assert job.task_id not in s._app_task_ids()                          # 任务流里显示为 Agent，不是工作台
 
 
 async def test_agent_over_threshold_waits_for_approval(env):

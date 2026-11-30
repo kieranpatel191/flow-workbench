@@ -374,7 +374,7 @@ class Studio:
         self._settled_tasks: set[str] = set()
 
     def _app_task_ids(self) -> set[str]:
-        return {j.task_id for j in self.jobs.values() if j.task_id} | set(getattr(self, "app_ids", ()))
+        return {j.task_id for j in self.jobs.values() if j.task_id and j.source == "app"} | set(getattr(self, "app_ids", ()))
 
     def emit(self, type_: str, task_id: str | None = None, /, **data: Any) -> None:
         # 前两个参数只能按位置传：事件数据里常有名为 task_id 的字段，不能和它撞名

@@ -491,6 +491,7 @@
   $$(".nv").forEach(n => { const t = n.textContent.trim(); if (/^(角色|收藏)/.test(t)) n.hidden = true; });
   $$(".grp").forEach(g => { if (g.querySelector(".nv[data-proj='p1']")) g.hidden = true; });
   const engUp = $("#engUp"); if (engUp) engUp.hidden = true;
+  const demoBtn = $("#demoBtn"); if (demoBtn) demoBtn.hidden = true;   // 「演示分支」只在 ?demo 里有意义
   const engRow = $("#engVer")?.closest(".gate")?.querySelector("small"); if (engRow) engRow.textContent = "工作台正在使用";
   const lh = $(".logd .lh span"); if (lh) lh.innerHTML = "和终端里 <code>studio watch</code> 的输出一致";
   // 入口：按近期任务统计，不写死「在线」
