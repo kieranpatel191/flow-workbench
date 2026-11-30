@@ -1,0 +1,318 @@
+/* Flow 工作台 · 真实数据层
+ * 设计稿（index.html）里的交互全部保留；这里把演示数据换成后端接口与实时事件。
+ * 后端：studio serve（同源）。接口见 backend/src/studio/api.py。
+ */
+(function () {
+  if (DEMO) return;
+
+  // ---------- 小工具 ----------
+  async function call(url, opt) {
+    const r = await fetch(url, opt);
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) { const e = new Error(body.detail || r.statusText); e.status = r.status; e.body = body; throw e; }
+    return body;
+  }
+  const post = (u, b) => call(u, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b || {}) });
+  const put = (u, b) => call(u, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(b || {}) });
+  const hashSeed = s => { let h = 0; for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) | 0; return Math.abs(h) % 997; };
+  const ZH = { queued: "排队", preparing: "准备", submitted: "已提交", generating: "生成中", done: "完成", failed: "失败", cancelled: "已取消", unknown: "结果不明" };
+
+  // ---------- 状态机：只画 gflow 真实提供的阶段 ----------
+  NODES.splice(0, NODES.length,
+    ["排队", "pending"], ["准备", "processing · 占用账号、启动浏览器、核价"], ["提交", "submit_attempted"], ["生成中", "remote_started"], ["完成", "completed"]);
+  const L_SUBMIT = 2, L_GEN = 3, L_DONE = 4;
+  const STAGE_I = { queued: 0, preparing: 1, submitted: 2, generating: 3, done: 4 };
+  const EXPECT_S = { video: 70, image: 25 };   // 生成中的预估时长，只用来画进度环，会标注「估计」
+
+  BR.rejected = { c: "bad", t: "", i: '<circle cx="8" cy="8" r="6"/><path d="M4 12L12 4"/>' };
+  BR.failed = { c: "bad", t: "", i: '<circle cx="8" cy="8" r="6"/><path d="M8 5v3.5M8 11v.01"/>' };
+  BR.cancelled = { c: "info", t: "提交前取消，没有扣点。", i: '<path d="M4 7l-2 2 2 2M2 9h8a4 4 0 0 0 0-8"/>' };
+
+  tcHTML = function (t) {
+    return `<button class="tc-h" aria-expanded="${openId === t.id}"><span class="src ${t.src}">${SRCI[t.src]}</span><span class="t">${esc(t.label)}</span><span class="c">${t.creditsShow}</span><span class="s"></span><span class="mode">${t.headed ? "弹出 Chrome" : "后台"}</span><div class="dots">${NODES.map(() => "<i></i>").join("")}</div></button>
+ <div class="tc-b"><div>${t.pending ? `<div class="undo-pill"><svg viewBox="0 0 18 18"><circle cx="9" cy="9" r="7" stroke-dashoffset="0"/></svg><span class="ul">3 秒后进入队列</span><button>撤回 ⌘Z</button></div>` : ""}
+ <div class="sm"><div class="rail"></div><div class="rail-f"></div><div class="comet"></div><div class="zone">提交前 · 随时可撤回 · 不扣点</div>
+ ${NODES.map((n, i) => `${i === L_SUBMIT ? '<div class="line"><span class="coin"></span>扣点线 · 之后无法取消</div>' : ""}<div class="nd" data-i="${i}"><span class="dot"><svg viewBox="0 0 10 10"><path d="M2 5.2l2 2 4-4.4"/></svg></span><span class="lb"><b>${n[0]}</b><code>${n[1]}</code></span><span class="tm"></span>${i === L_GEN ? '<svg class="ring" viewBox="0 0 26 26"><circle cx="13" cy="13" r="11.5" stroke-dashoffset="72"/></svg>' : ""}</div>`).join("")}
+ </div>${t.cmd ? `<div class="tc-foot"><span class="minicode" style="flex:1;min-width:0">${esc(t.cmd)}</span></div>` : ""}</div></div>`;
+  };
+
+  const _paint = paint;
+  paint = function (t) {
+    if (!t.live) return _paint(t);
+    const el = $(`#feed [data-id="${t.id}"]`); if (!el) return;
+    const ci = t.end ? null : t.pending ? null : (STAGE_I[t.stage] ?? 0);
+    const reached = t.reached ?? 0;
+    const dots = [...el.querySelectorAll(".dots i")];
+    dots.forEach((d, i) => { d.className = (t.end === "done" || i < (ci ?? reached + 1)) && i !== ci ? "d" : (i === ci ? "n" : ""); });
+    if (t.end && t.end !== "done" && t.end !== "undo") dots[t.failAt ?? 0].className = t.end === "cancelled" ? "w" : "f";
+    const S = el.querySelector(".tc-h .s"); S.className = "s";
+    if (t.pending) S.textContent = `${t.pendLeft} 秒后进入队列`;
+    else if (t.end === "done") { S.textContent = `完成 · 用时 ${t.sec} 秒`; S.classList.add("okc"); }
+    else if (t.end === "undo") { S.textContent = "已撤回 · 未扣点"; S.classList.add("okc"); }
+    else if (t.end === "rejected") { S.textContent = "没有提交 · 未扣点"; S.classList.add("badc"); }
+    else if (t.end) { S.textContent = `${ZH[t.end] || t.end}${t.spent === false ? " · 未扣点" : t.spent ? " · 可能已扣点" : ""}`; S.classList.add(t.end === "cancelled" ? "warnc" : "badc"); }
+    else if (t.approval) { S.textContent = "等你批准"; S.classList.add("warnc"); }
+    else if (t.waiting) { S.textContent = `节奏控制 · 还要等 ${t.waiting} 秒`; S.classList.add("warnc"); }
+    else S.textContent = `${ZH[t.stage] || "排队"}${ci === L_GEN ? " · 约 " + Math.round(t.prog * 100) + "%（估计）" : ""} · ${t.sec} 秒`;
+    if (!el.classList.contains("open")) return;
+    const nds = [...el.querySelectorAll(".nd")], sm = el.querySelector(".sm");
+    nds.forEach((nd, i) => {
+      const was = nd.classList.contains("done");
+      nd.classList.remove("now", "fail", "warnn", "skip");
+      const isDone = t.end === "done" ? true : (ci != null ? i < ci : i <= reached && !t.end) || (t.end && i < (t.failAt ?? 0));
+      nd.classList.toggle("done", isDone);
+      if (isDone && !was) { nd.classList.remove("pop"); void nd.offsetWidth; nd.classList.add("pop"); }
+      if (ci === i) nd.classList.add("now");
+      nd.querySelector(".tm").textContent = t.stamps?.[i] || "";
+      const r = nd.querySelector(".ring circle"); if (r) r.style.strokeDashoffset = ci === L_GEN ? 72 * (1 - t.prog) : (isDone ? 0 : 72);
+    });
+    if (t.end && t.end !== "done" && t.end !== "undo") nds[t.failAt ?? 0].classList.add(t.end === "cancelled" ? "warnn" : "fail");
+    const notes = [...(t.notes || [])];
+    if (t.waitNote) notes.push({ at: 0, c: "warn", text: t.waitNote, wait: true });
+    const bk = notes.map(n => n.c + n.at + n.text.length).join();
+    if (sm._bk !== bk) {
+      sm._bk = bk; sm.querySelectorAll(".br").forEach(b => b.remove());
+      notes.forEach(n => { const d = document.createElement("div"); d.className = "br " + n.c; d.innerHTML = `<svg viewBox="0 0 16 16">${n.wait ? '<circle cx="8" cy="8" r="6"/><path d="M8 5v3.5l2 1.2"/>' : (BR[n.k] || BR.failed).i}</svg><span></span>`; d.querySelector("span").textContent = n.text; nds[n.at].after(d); });
+    }
+    const smR = sm.getBoundingClientRect(), top = n => nds[n].getBoundingClientRect().top - smR.top + nds[n].offsetHeight / 2;
+    const rail = sm.querySelector(".rail"), rf = sm.querySelector(".rail-f"), cm = sm.querySelector(".comet");
+    rail.style.top = top(0) + "px"; rail.style.height = (top(L_DONE) - top(0)) + "px"; rf.style.top = top(0) + "px";
+    const reach = t.end === "done" ? L_DONE : (ci ?? t.failAt ?? reached);
+    rf.style.height = Math.max(0, top(reach) - top(0)) + "px";
+    rf.style.background = t.end && t.end !== "done" && t.end !== "undo" ? "var(--bad)" : "var(--ok)";
+    if (ci != null && !t.end) { cm.classList.remove("stop"); cm.style.top = (top(ci) - 6) + "px"; } else cm.classList.add("stop");
+  };
+
+  // 让「生成中」的进度环按时间估计走（gflow 不报百分比）
+  setInterval(() => tasks.forEach(t => {
+    if (t.live && !t.end && t.stage === "generating") { t.genSec = (t.genSec || 0) + 1; t.prog = Math.min(0.95, t.genSec / (EXPECT_S[t.kindGroup] || 60)); }
+  }), 1000);
+
+  // ---------- 任务卡：来自工作台的请求 + gflow 数据库里的任务 ----------
+  const byJob = new Map(), byTask = new Map();
+  function liveTask(o) {
+    const t = Object.assign({ live: true, hist: [], steps: NODES.map((_, n) => ({ n })), pos: 0, branches: [], notes: [], stamps: {}, sec: 0, prog: 0, reached: 0, headed: false }, o);
+    t.id = o.id || ("x" + Math.random().toString(36).slice(2, 8));
+    tasks.unshift(t); renderFeed(t.id); return t;
+  }
+  function setStage(t, stage, extra) {
+    if (!t) return;
+    const prev = t.stage; t.stage = stage;
+    const i = STAGE_I[stage];
+    if (i != null) { t.reached = Math.max(t.reached, i); t.pos = i; if (!t.stamps[i]) t.stamps[i] = t.sec + "s"; }
+    if (["done", "failed", "unknown", "cancelled"].includes(stage)) {
+      t.end = stage; t.failAt = stage === "done" ? undefined : t.reached;
+      if (extra?.may_have_spent !== undefined) t.spent = extra.may_have_spent;
+      if (stage !== "done") t.notes.push({ at: t.reached, c: stage === "cancelled" ? "info" : "bad", k: stage === "cancelled" ? "cancelled" : "failed",
+        text: stage === "cancelled" ? "提交前取消，没有扣点。" : `${ZH[stage]}。${extra?.error?.detail || extra?.error?.type || ""}${extra?.may_have_spent === false ? " 没有扣点。" : extra?.may_have_spent ? " 可能已扣点，不会自动重新提交。" : ""}` });
+      if (stage === "done") { onDone(t); }
+    }
+    if (prev !== stage) log(t.src, `#${shortId(t)} ${ZH[prev] || "新任务"} → ${ZH[stage] || stage}`, stage === "done" ? "ok" : ["failed", "unknown"].includes(stage) ? "bad" : "");
+    t.pending = false; paint(t); feedSummary(); renderMini();
+  }
+  const shortId = t => (t.taskId || t.id).slice(0, 6);
+  const kindLabel = k => ({ t2v: "文生视频", i2v: "图生视频", r2v: "参考图生视频", t2i: "生图", i2i: "以图生图", extend: "延长", edit: "改视频", upscale: "超分", video: "视频", image: "生图" }[k] || k);
+
+  function fromTaskView(tv, isNew) {
+    let t = byTask.get(tv.id);
+    if (!t) {
+      if (tv.source === "app") return;                       // 工作台自己的请求由 job 事件建卡
+      const group = ["t2i", "i2i"].includes(tv.kind) ? "image" : "video";
+      t = liveTask({ src: tv.source, label: `${kindLabel(tv.kind)}${tv.prompt_preview ? " · " + tv.prompt_preview.slice(0, 14) : ""}`, creditsShow: "—", taskId: tv.id, kindGroup: group,
+        cmd: tv.source === "term" ? `终端：gflow ${tv.kind} …` : `MCP：gflow_generate_${group}(mode="${tv.kind}")` });
+      byTask.set(tv.id, t);
+      if (isNew) log(tv.source, `#${shortId(t)} 新任务：${kindLabel(tv.kind)}`);
+    }
+    setStage(t, tv.stage, tv);
+  }
+
+  async function onDone(t) {
+    t.sec = t.sec || 0;
+    await loadMedia(true);
+    const card = $(`#feed [data-id="${t.id}"] .src`), tile = $("#wall .tile");
+    if (card && tile && tile._it) flyIn(card, tile, tile._it.seed);
+    if (card) { const r = card.getBoundingClientRect(); haptic(r.left + r.width / 2, r.top + r.height / 2, "任务完成"); }
+    refreshState(); loadCredits(true);
+  }
+
+  // 工作台发起：覆盖设计稿的 submit / undo
+  function buildArgs() {
+    const img = st.mode === "t2i", m = mm();
+    const prompt = $("#prompt").value.trim();
+    if (!prompt) throw new Error("先写一句提示词");
+    if (img) return { kind: "image", args: { prompt, model: st.imodel, aspect: st.ar, count: st.n } };
+    const args = { prompt, mode: st.mode, aspect: st.ar, model: st.model, duration: st.dur, count: st.n, max_credits: st.cap };
+    if (m.res) args.resolution = st.res;
+    const a = $("#wA")._it, b = st.wB;
+    if (st.mode === "i2v") { if (!a?.path) throw new Error("图生视频要一张首帧：从作品里拖一张进来"); args.initial_frame = a.path; if (b?.path) args.end_frame = b.path; }
+    if (st.mode === "r2v") { if (!a?.path) throw new Error("参考图生视频要至少一张参考图"); args.reference_images = [a.path]; }
+    return { kind: "video", args };
+  }
+  submit = async function () {
+    let req; try { req = buildArgs(); } catch (e) { return toast(e.message); }
+    const c = st.mode === "t2i" ? 0 : (st.quoted ?? cost());
+    if (c != null && c > st.cap) { toast(`预计 ${c} 点，超过上限 ${st.cap} 点。调高上限或降低规格`); openFold("#fQ"); return; }
+    try {
+      const job = await post("/api/generate", { ...req, credits_est: c });
+      const label = `${kindLabel(st.mode)} × ${st.n}`;
+      const t = liveTask({ id: "j" + job.id, src: "app", label, creditsShow: c == null ? "待核价" : c ? c + " 点" : "0 点", pending: true, pendLeft: 3, jobId: job.id, kindGroup: req.kind,
+        cmd: $("#mirror").innerText.split("\n# 出片后")[0].replace(/\s+/g, " ").trim() });
+      byJob.set(job.id, t); openId = t.id; showR(true); setRP("act"); renderFeed(); pendingT = t;
+      const ring = $(`#feed [data-id="${t.id}"] .undo-pill circle`); requestAnimationFrame(() => { if (ring) ring.style.strokeDashoffset = "44"; });
+      t.timer = setInterval(() => { t.pendLeft = Math.max(0, t.pendLeft - 1); const ul = $(`#feed [data-id="${t.id}"] .ul`); if (ul) ul.textContent = t.pendLeft + " 秒后进入队列"; paint(t); if (!t.pendLeft) clearInterval(t.timer); }, 1000);
+      log("app", `#${job.id.slice(0, 6)} 已排定，3 秒后进入队列（⌘Z 撤回）`);
+    } catch (e) { toast("没有提交：" + e.message); }
+  };
+  $("#go").onclick = () => submit();
+  undo = async function (t) {
+    t = t || pendingT; if (!t || !t.pending) return toast("没有可撤回的任务");
+    try { await post(`/api/jobs/${t.jobId}/undo`); } catch (e) { return toast("已经过了撤回时间"); }
+    clearInterval(t.timer); t.pending = false; t.end = "undo"; t.failAt = 0; t.notes.push({ at: 0, c: "info", k: "cancelled", text: "你撤回了，任务没有进入 Flow，没有扣点。" });
+    $(`#feed [data-id="${t.id}"] .undo-pill`)?.remove(); pendingT = null; paint(t); feedSummary(); toast("已撤回，没有扣点");
+  };
+
+  // 核价：零扣点（后端用 --max-credits 0 读 Flow 报价）
+  $("#quote").onclick = async () => {
+    if (st.mode === "t2i") return toast("生图不扣积分，不用核价");
+    let req; try { req = buildArgs(); } catch (e) { return toast(e.message); }
+    const q = $("#quote"); q.classList.add("busy"); log("app", "核价：读取 Flow 页面上的报价（不提交、不扣点）");
+    try {
+      const r = await post("/api/quote", req);
+      if (r.credits == null) { toast("没读到报价：" + (r.error?.detail || "稍后再试")); log("app", "核价失败", "bad"); }
+      else { st.quoted = r.credits; renderCost(); renderSumQ(); toast(`Flow 报价 ${r.credits} 点${r.source === "cache" ? "（10 分钟内的同款报价）" : ""}`); log("app", `核价结果 ${r.credits} 点`, "ok"); }
+    } catch (e) { toast("核价接口不可用：" + e.message); }
+    q.classList.remove("busy");
+  };
+
+  // 批准：后端要求批准时，落下表单，按住批准 / 拒绝
+  function askLive(t, reasons, credits) {
+    t.approval = true; paint(t);
+    approveOwn(credits ?? 0, (reasons || []).join("；") || "按你的设置需要批准", async () => {
+      try { await post(`/api/jobs/${t.jobId}/decision?approve=true`); t.approval = false; paint(t); } catch (e) { toast(e.message); }
+    });
+    const deny = $("#deny"); if (deny) deny.onclick = async () => { $("#sheetWrap").classList.remove("on"); try { await post(`/api/jobs/${t.jobId}/decision?approve=false`); } catch (e) {} };
+  }
+
+  // ---------- 实时事件 ----------
+  function connect() {
+    const es = new EventSource("/api/events");
+    const on = (type, fn) => es.addEventListener(type, e => { try { fn(JSON.parse(e.data)); } catch (err) { console.error(type, err); } });
+    on("job.scheduled", ev => { const t = byJob.get(ev.task_id); if (t) t.pendLeft = Math.max(0, Math.round(ev.data.undo_until - Date.now() / 1000)); });
+    on("job.undone", ev => { const t = byJob.get(ev.task_id); if (t && !t.end) { t.end = "undo"; t.failAt = 0; paint(t); } });
+    on("pace.wait", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; t.waiting = ev.data.wait_s; t.waitNote = ev.data.reason; paint(t); renderMini(); });
+    on("spend.approval", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; askLive(t, ev.data.reasons, ev.data.credits); });
+    on("job.rejected", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; t.end = "rejected"; t.failAt = 0; t.approval = false; t.notes.push({ at: 0, c: "bad", k: "rejected", text: (ev.data.reasons || []).join("；") + "。没有扣点。" }); paint(t); feedSummary(); log("app", `#${ev.task_id.slice(0, 6)} 没有提交：${(ev.data.reasons || []).join("；")}`, "bad"); });
+    on("job.error", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; t.end = "failed"; t.failAt = 0; t.notes.push({ at: 0, c: "bad", k: "failed", text: "交给 gflow 时出错：" + String(ev.data.error).slice(0, 160) }); paint(t); log("app", "交给 gflow 时出错", "bad"); });
+    on("job.dispatched", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.taskId = ev.data.task_id; t.waiting = 0; t.waitNote = null; byTask.set(ev.data.task_id, t); setStage(t, "queued"); log("app", `#${ev.task_id.slice(0, 6)} 已交给 gflow`); });
+    const taskEv = isNew => ev => { const tv = ev.data.task; if (tv) fromTaskView(tv, isNew); };
+    on("task.created", taskEv(true)); on("task.stage", taskEv(false)); on("task.updated", taskEv(false));
+    on("pace.cooldown", () => refreshState());
+    on("engine.status", ev => { if (ev.data.settings_changed) loadSettings(); });
+    es.onopen = () => { $(".offline")?.remove(); };
+    es.onerror = () => { if (!$(".offline")) { const d = document.createElement("div"); d.className = "offline"; d.textContent = "和后端的连接断了，正在重连…"; win.append(d); } };
+  }
+
+  // ---------- 侧栏：节奏、预算、余额 ----------
+  let S = null;
+  govRender = function () {
+    if (!S) return; const p = S.pace, s = p.settings, tier = s.tiers[s.tier], n = p.heat;
+    $("#heatTxt").textContent = `${n} / ${tier.max_per_10min} 次`; $("#heatFill").style.width = Math.min(100, n / 14 * 100) + "%";
+    $("#heatFill").style.background = n >= tier.max_per_10min ? "var(--bad)" : n >= tier.max_per_10min * .7 ? "var(--warn)" : "var(--ok)";
+    $("#heatTick").style.left = (tier.max_per_10min / 14 * 100) + "%";
+    const nx = p.next, ns = $("#nextSlot"); ns.classList.toggle("wait", !nx.ok); ns.querySelector("span").textContent = nx.ok ? "现在可以提交" : `下一次可提交：${nx.wait_s} 秒后`;
+    $("#paceTxt").textContent = `每次提交间隔至少 ${tier.min_gap_s} 秒，10 分钟最多 ${tier.max_per_10min} 次`;
+    const c = $("#cool"); c.classList.toggle("on", !!nx.cooling); if (nx.cooling) $("#coolT").textContent = `${Math.floor(nx.wait_s / 60)}:${String(nx.wait_s % 60).padStart(2, "0")}`;
+    const sg = $("#paceSeg"); sg.querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.v === s.tier)); sg._place && sg._place();
+  };
+  budRender = function () {
+    if (!S) return; const b = S.budget, bs = b.settings;
+    $("#todayTxt").textContent = `${nf(b.today)} / ${nf(bs.daily_cap)}`;
+    const p = Math.min(100, b.today / Math.max(1, bs.daily_cap) * 100); $("#todayFill").style.width = p + "%"; $("#todayFill").style.background = p >= 100 ? "var(--bad)" : p >= 80 ? "var(--warn)" : "var(--accent)";
+    $("#usedSide").textContent = nf(b.month); $("#monthCap").textContent = nf(bs.monthly_cap);
+    $("#gateSw").setAttribute("aria-checked", bs.agent_spend_allowed); $("#gateTxt").textContent = bs.agent_spend_allowed ? `MCP 单次超过 ${bs.approve_over} 点要你批准` : "已关闭：Agent 只能生图和查询";
+    BUD.today = b.today; renderGauge();
+  };
+  function syncLocalFromServer() {
+    const s = S.pace.settings, b = S.budget.settings;
+    GOV.mode = s.tier; GOV.coolMin = s.cooldown_min; GOV.coolMode = s.cooldown_mode === "downgrade" ? "safe" : "queue"; GOV.doubleOnRepeat = s.double_on_repeat;
+    for (const [k, v] of Object.entries(s.tiers)) GOV.modes[k] = { n: v.name, gap: v.min_gap_s, max: v.max_per_10min };
+    Object.assign(BUD, { daily: b.daily_cap, approve: b.approve_over, monthly: b.monthly_cap, over: b.over_daily, applyApp: b.apply_to_app, warnTerm: b.warn_terminal, today: S.budget.today });
+    plan = b.plan; agentGate = b.agent_spend_allowed;
+  }
+  async function refreshState() {
+    try { S = await call("/api/state"); syncLocalFromServer(); govRender(); budRender(); $(".offline")?.remove(); }
+    catch (e) { /* 断线提示由事件流负责 */ }
+  }
+  async function loadCredits(refresh) {
+    try { const r = await call(`/api/credits?refresh=${!!refresh}`); if (r.credits != null) { balance = r.credits; $("#bal").textContent = nf(r.credits); $("#balTop").textContent = nf(r.credits); } } catch (e) {}
+  }
+  async function loadSettings() { await refreshState(); }
+
+  // 设置窗口：关闭时把改动写回后端
+  async function pushSettings() {
+    if (!S) return;
+    const tiers = {}; for (const [k, v] of Object.entries(GOV.modes)) tiers[k] = { name: v.n, min_gap_s: v.gap, max_per_10min: v.max };
+    const pace = { tier: GOV.mode, tiers, cooldown_min: GOV.coolMin, cooldown_mode: GOV.coolMode === "safe" ? "downgrade" : "queue", double_on_repeat: GOV.doubleOnRepeat };
+    const budget = { plan, daily_cap: BUD.daily, over_daily: BUD.over, approve_over: BUD.approve, apply_to_app: BUD.applyApp, warn_terminal: BUD.warnTerm, monthly_cap: BUD.monthly, agent_spend_allowed: agentGate };
+    try { await put("/api/settings/pace", pace); await put("/api/settings/budget", budget); log("app", "设置已保存", "ok"); }
+    catch (e) { toast("设置没保存：" + e.message); }
+    refreshState();
+  }
+  const _close = prefsClose; prefsClose = function () { _close(); pushSettings(); };
+  $("#pfClose").onclick = () => prefsClose();
+  $("#prefsWrap").addEventListener("click", e => { if (e.target.id === "prefsWrap") pushSettings(); });
+  const _open = prefsOpen; prefsOpen = async function (tab) { await refreshState(); _open(tab); };
+  $("#tPrefs").onclick = () => prefsOpen(); $("#paceMore").onclick = () => prefsOpen("pace"); $("#budMore").onclick = () => prefsOpen("credit");
+  // 侧栏的档位切换、Agent 开关、结束冷却：直接写后端
+  (function () {
+    const old = $("#paceSeg"), seg = old.cloneNode(true); old.replaceWith(seg);
+    segInit(seg, async v => { GOV.mode = v; await pushSettings(); toast(`节奏已切到「${GOV.modes[v].n}」`); });
+    const sw = $("#gateSw"), sw2 = sw.cloneNode(true); sw.replaceWith(sw2);
+    sw2.onclick = async () => { agentGate = !agentGate; sw2.setAttribute("aria-checked", agentGate); await pushSettings(); toast(agentGate ? "已允许 Agent 花积分" : "已禁止 Agent 花积分"); };
+    $("#coolSkip").onclick = async () => { try { await post("/api/pace/end-cooldown"); toast("已结束冷却"); refreshState(); } catch (e) { toast(e.message); } };
+  })();
+
+  // ---------- 媒体库 ----------
+  const _tileEl = tileEl;
+  tileEl = function (it, born) {
+    const b = _tileEl(it, born);
+    if (it.thumb) { const im = new Image(); im.className = "art thumb"; im.loading = "lazy"; im.alt = ""; im.src = it.thumb; im.onerror = () => im.remove(); b.querySelector(".art").replaceWith(im); }
+    return b;
+  };
+  const _renderDet = renderDet;
+  renderDet = function (it) {
+    _renderDet(it);
+    if (!it.mediaId) return;
+    const pv = $("#pv");
+    if (it.d) { pv.outerHTML = `<video id="pv" src="/api/media/${it.mediaId}/file" poster="${it.thumb || ""}" controls playsinline preload="metadata" style="width:100%;aspect-ratio:16/9;border-radius:11px;background:#000"></video>`; }
+    else if (it.thumb) { pv.querySelector(".art").outerHTML = `<img class="art" src="/api/media/${it.mediaId}/file" alt="" style="width:100%;height:100%;object-fit:cover">`; }
+    $("#wipe")?.parentElement?.previousElementSibling?.remove(); $("#wipe")?.parentElement?.remove();   // 首帧核对要等第二段后半实现
+  };
+  async function loadMedia(born) {
+    try {
+      const list = await call("/api/media?limit=200");
+      const known = new Set(items.map(i => i.mediaId));
+      items = list.filter(m => m.exists).reverse().map(m => ({
+        mediaId: m.id, seed: hashSeed(m.id), t: m.prompt_preview ? m.prompt_preview.slice(0, 16) : (m.kind === "video" ? "视频" : "图片"),
+        d: m.kind === "video" ? Math.max(1, Math.round(m.duration_s || 4)) : 0, src: (m.command || "").startsWith("worker") ? "mcp" : "term", proj: "all",
+        p: m.prompt_preview || "", model: m.model || "—", res: m.kind === "video" ? "" : "图片", c: 0, path: m.path, thumb: `/api/media/${m.id}/thumb?w=480`, born: born && !known.has(m.id) }));
+      renderWall();
+      $("#nAll").textContent = items.length;
+    } catch (e) { if (e.status !== 404) toast("媒体库读不出来：" + e.message); }
+  }
+  // 首帧格子：记住拖进来的作品（带本地路径）
+  const _setWell = setWell;
+  setWell = function (k, it, label, from) { _setWell(k, it, label, from); (k === "a" ? $("#wA") : $("#wB"))._it = it; };
+
+  // ---------- 开场 ----------
+  $$(".grp").forEach(g => { if (g.querySelector(".nv[data-proj='p1']")) g.hidden = true; });   // 项目分组：第二段后半接入
+  clearWell("a");
+  refreshState(); loadCredits(false); loadMedia(false);
+  call("/api/state").then(s => {
+    const recent = s.tasks.slice(0, 12).reverse();
+    recent.forEach(tv => fromTaskView(tv, false));
+    log("app", `已连接工作台后端 · gflow ${s.engine.running ? "运行中" : "未运行"} · 近期任务 ${s.tasks.length} 个`, s.engine.running ? "ok" : "bad");
+  }).catch(() => log("app", "连不上工作台后端", "bad"));
+  connect();
+  setInterval(refreshState, 3000);
+})();
