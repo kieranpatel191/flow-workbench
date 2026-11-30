@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 from datetime import datetime
 
@@ -52,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="studio", description="Flow 工作台后端")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("serve", help="启动工作台后端")
-    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8780)))
     w = sub.add_parser("watch", help="实时看所有入口的任务")
     w.add_argument("--interval", type=float, default=0.5)
     a = ap.parse_args(argv)
