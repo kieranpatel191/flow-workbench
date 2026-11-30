@@ -332,6 +332,10 @@
   tileEl = function (it, born) {
     const b = _tileEl(it, born);
     if (it.thumb) { const im = new Image(); im.className = "art thumb"; im.loading = "lazy"; im.alt = ""; im.src = it.thumb; im.onerror = () => im.remove(); b.querySelector(".art").replaceWith(im); }
+    if (it.variant) {
+      const v = document.createElement("span"); v.className = "vstack"; v.style.cssText = "left:6px;right:auto;background:var(--accent)"; v.textContent = it.variant.toUpperCase().replace("P", "p");
+      b.append(v); b.setAttribute("aria-label", b.getAttribute("aria-label") + `，超分版本 ${it.variant}`);
+    }
     return b;
   };
   const _renderDet = renderDet;
@@ -344,6 +348,16 @@
     $("#wipe")?.parentElement?.previousElementSibling?.remove(); $("#wipe")?.parentElement?.remove();   // 首帧核对要等第二段后半实现
     // 真实操作
     const act = k => $(`#det .act[data-a="${k}"]`);
+    if (it.variant) {
+      const parent = items.find(x => x.mediaId === it.parentId);
+      $("#det .prov").innerHTML = `<span class="src app">${SRCI.app}</span>超分版本 ${esc(it.variant)} · 原片：${parent ? `<button class="more" id="toParent">${esc(parent.t)}</button>` : "已不在媒体库"}`;
+      $("#toParent")?.addEventListener("click", () => { const tl = [...$$("#wall .tile")].find(x => x._it === parent); if (tl) { select(tl); tl.scrollIntoView({ block: "nearest", behavior: "smooth" }); } });
+      const spec = $("#det .kv dd:nth-of-type(2)"); if (spec) spec.textContent = `${it.variant} · 约 ${it.d} 秒`;
+      act("ext")?.remove(); act("up1080")?.remove();   // 延长、超分都针对 Flow 上的原片，超分出来的副本不适用
+      const upCmd = `gflow video upscale ${parent?.flowId || "<原片媒体ID>"} --scale ${it.variant}`;
+      const mc = $("#det .minicode"); if (mc) mc.textContent = upCmd;
+      const cp = $("#copyDet"); if (cp) cp.onclick = () => { navigator.clipboard?.writeText(upCmd); toast("命令已复制"); };
+    }
     if (act("ext")) { act("ext").querySelector("span").textContent = "接着拍 3–10 秒，先核价"; act("ext").onclick = () => setExtend(it); }
     if (act("up1080")) {
       const extra = Math.max(0, (it.d || 0) - 10);
@@ -361,7 +375,7 @@
       const list = await call("/api/media?limit=200");
       const known = new Set(items.map(i => i.mediaId));
       items = list.filter(m => m.exists).reverse().map(m => ({
-        mediaId: m.id, flowId: m.media_id, seed: hashSeed(m.id), t: m.prompt_preview ? m.prompt_preview.slice(0, 16) : (m.kind === "video" ? "视频" : "图片"),
+        mediaId: m.id, flowId: m.variant ? null : m.media_id, variant: m.variant || null, parentId: m.parent_id || null, seed: hashSeed(m.id), t: m.prompt_preview ? m.prompt_preview.slice(0, 16) : (m.kind === "video" ? "视频" : "图片"),
         d: m.kind === "video" ? Math.max(1, Math.round(m.duration_s || 4)) : 0, src: (m.command || "").startsWith("worker") ? "mcp" : "term", proj: "all",
         p: m.prompt_preview || "", model: m.model || "—", res: m.kind === "video" ? "" : "图片", c: null, created: m.created_at, path: m.path, thumb: `/api/media/${m.id}/thumb?w=480`, born: born && !known.has(m.id) }));
       renderWall();

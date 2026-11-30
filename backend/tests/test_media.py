@@ -476,3 +476,36 @@ async def test_thumb_generates_and_caches_video_and_image(
         assert await lib.thumb("a-vid", width=120) is None
         # 非法 asset_id / 路径穿越 → 返回 None
         assert await lib.thumb("../a-vid", width=240) is None
+
+
+def test_upscaled_versions_are_listed_next_to_parent(tmp_path, monkeypatch):
+    """gflow 不登记超分结果；按「<原媒体ID>_<清晰度>」在下载目录里找到并挂到原片后面。"""
+    import shutil
+    import subprocess
+
+    from studio.media import MediaLibrary
+
+    if not shutil.which("ffmpeg"):
+        import pytest
+        pytest.skip("没有 ffmpeg")
+    out_dir = tmp_path / "downloads"
+    (out_dir / "videos" / "2026-11-30").mkdir(parents=True)
+    mid = "2cb23f5f-b30d-4354-adc7-81fb922d3248"
+    up = out_dir / "videos" / "2026-11-30" / f"{mid}_720p.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=1", str(up)], check=True)
+    (out_dir / f"{mid}_999p.mp4").write_bytes(b"x")          # 不认识的清晰度不算
+    (out_dir / "other_720p.mp4").write_bytes(b"x")            # 不是 UUID 前缀不算
+
+    lib = MediaLibrary(tmp_path / "missing.db", tmp_path / "thumbs", out_dir=out_dir)
+    parent = {"id": "asset-1", "media_id": mid, "kind": "video", "path": "/x.mp4", "exists": True,
+              "created_at": "2026-11-30T13:00:00.000Z", "prompt_preview": "fox", "model": "omni", "duration_s": 4.0,
+              "operation_id": "op", "command": "video t2v"}
+    items = lib._with_derived([parent], None)
+    assert [i["id"] for i in items][0] == "asset-1"
+    assert len(items) == 2
+    d = items[1]
+    assert d["id"].startswith("d_") and d["parent_id"] == "asset-1" and d["variant"] == "720p"
+    assert d["prompt_preview"] == "fox" and d["kind"] == "video"
+    assert lib.file_path(d["id"]) == up.resolve()
+    assert lib.file_path("d_" + "0" * 20) is None
+    assert lib._with_derived([parent], "image") == [parent]

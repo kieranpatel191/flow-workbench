@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
+import re
 import shutil
+from datetime import UTC, datetime
 import sqlite3
 import threading
 import uuid
@@ -21,6 +24,38 @@ log = structlog.get_logger(__name__)
 _BUSY_TIMEOUT_MS = 5000
 _THUMB_TIMEOUT_S = 30.0
 _MAX_THUMB_WIDTH = 4096
+
+
+_DERIVED_RE = re.compile(r"^(?P<mid>[0-9a-fA-F-]{8,64})_(?P<scale>270p|360p|720p|1080p|2k|4k)\.(?P<ext>mp4|mov|webm|gif|png|jpe?g|webp)$", re.IGNORECASE)
+_DERIVED_MAX_DEPTH = 3
+
+
+def _gflow_output_dir() -> Path | None:
+    try:
+        from gflow_cli.config import get_settings
+
+        return Path(get_settings().output_dir)
+    except Exception:  # noqa: BLE001 - 读不到就不扫超分文件
+        return None
+
+
+def _scan_derived(root: Path | None) -> dict[str, list[tuple[str, str, Path]]]:
+    """在下载目录里找超分版本：返回 {原媒体ID: [(清晰度, 种类, 路径)]}。只看三层以内。"""
+    found: dict[str, list[tuple[str, str, Path]]] = {}
+    if root is None or not root.is_dir():
+        return found
+    base_depth = len(root.resolve().parts)
+    for dirpath, dirnames, filenames in os.walk(root):
+        if len(Path(dirpath).resolve().parts) - base_depth >= _DERIVED_MAX_DEPTH:
+            dirnames[:] = []
+        for name in filenames:
+            m = _DERIVED_RE.match(name)
+            if not m:
+                continue
+            ext = m["ext"].lower()
+            kind = "video" if ext in ("mp4", "mov", "webm") else "image"
+            found.setdefault(m["mid"].lower(), []).append((m["scale"].lower(), kind, Path(dirpath) / name))
+    return found
 
 
 def _is_safe_asset_id(asset_id: Any) -> bool:
@@ -49,9 +84,12 @@ def _safe_existing_file(raw_path: Any) -> Path | None:
 class MediaLibrary:
     """只读访问 gflow.db 的作品表，严格过滤被取代（superseded）与云端文件。"""
 
-    def __init__(self, db_path: Path, thumbs_dir: Path) -> None:
+    def __init__(self, db_path: Path, thumbs_dir: Path, out_dir: Path | None = None) -> None:
         self._db_path = Path(db_path)
         self._thumbs_dir = Path(thumbs_dir)
+        # gflow 的下载目录：超分出来的文件不登记进数据库，只按「<原媒体ID>_<清晰度>.<扩展名>」存在这里
+        self._out_dir = Path(out_dir) if out_dir is not None else _gflow_output_dir()
+        self._derived: dict[str, tuple[str, Path]] = {}
         self._conn: sqlite3.Connection | None = None
         self._file_id: tuple[int, int] | None = None
         self._lock = threading.Lock()
@@ -273,11 +311,38 @@ class MediaLibrary:
                     "command": str(row["command"]) if row["command"] is not None else None,
                 }
             )
-        return items
+        return self._with_derived(items, kind)
+
+    def _with_derived(self, items: list[dict[str, Any]], kind: str | None) -> list[dict[str, Any]]:
+        """把下载目录里的超分版本挂到原片后面：id 以 d_ 开头，带 parent_id 和 variant（清晰度）。"""
+        found = _scan_derived(self._out_dir)
+        derived_map: dict[str, tuple[str, Path]] = {}
+        out: list[dict[str, Any]] = []
+        for it in items:
+            out.append(it)
+            for scale, dkind, path in sorted(found.get(str(it.get("media_id") or "").lower(), []), key=lambda x: x[0]):
+                if kind is not None and dkind != kind:
+                    continue
+                did = "d_" + hashlib.sha1(str(path.resolve()).encode()).hexdigest()[:20]
+                derived_map[did] = (dkind, path.resolve())
+                try:
+                    mtime = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                except OSError:
+                    continue
+                out.append({**it, "id": did, "kind": dkind, "path": str(path), "exists": True, "created_at": mtime,
+                            "operation_id": None, "command": "upscale", "parent_id": it["id"], "variant": scale})
+        self._derived = derived_map
+        return out
 
     def _lookup_asset_file(self, asset_id: str) -> tuple[str, Path] | None:
         if not _is_safe_asset_id(asset_id):
             return None
+        if asset_id.startswith("d_"):
+            # 只认最近一次扫描到的超分文件；服务刚重启时先扫一遍
+            if asset_id not in self._derived:
+                self.list()
+            hit = self._derived.get(asset_id)
+            return hit if hit is not None and hit[1].is_file() else None
         with self._lock:
             conn = self._ensure_open()
             if conn is None:
