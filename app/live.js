@@ -53,7 +53,7 @@
     else if (t.end) { S.textContent = `${ZH[t.end] || t.end}${t.spent === false ? " · 未扣点" : t.spent ? " · 可能已扣点" : ""}`; S.classList.add(t.end === "cancelled" ? "warnc" : "badc"); }
     else if (t.approval) { S.textContent = "等你批准"; S.classList.add("warnc"); }
     else if (t.waiting) { S.textContent = `节奏控制 · 还要等 ${t.waiting} 秒`; S.classList.add("warnc"); }
-    else S.textContent = `${ZH[t.stage] || "排队"}${ci === L_GEN ? " · 约 " + Math.round(t.prog * 100) + "%（估计）" : ""} · ${t.sec} 秒`;
+    else S.textContent = t.step ? `${t.step} · ${t.sec} 秒` : `${ZH[t.stage] || "排队"}${ci === L_GEN ? " · 约 " + Math.round(t.prog * 100) + "%（估计）" : ""} · ${t.sec} 秒`;
     if (!el.classList.contains("open")) return;
     const nds = [...el.querySelectorAll(".nd")], sm = el.querySelector(".sm");
     nds.forEach((nd, i) => {
@@ -97,7 +97,9 @@
   }
   function setStage(t, stage, extra) {
     if (!t) return;
+    if (extra?.step) t.step = extra.step;
     const prev = t.stage; t.stage = stage;
+    if (stage === "done" && extra?.step && prev !== "done") t.notes.push({ at: L_DONE, c: "ok", k: "cancelled", text: "完成：" + extra.step });
     const i = STAGE_I[stage];
     if (i != null) { t.reached = Math.max(t.reached, i); t.pos = i; if (!t.stamps[i]) t.stamps[i] = t.sec + "s"; }
     if (["done", "failed", "unknown", "cancelled"].includes(stage)) {
@@ -369,6 +371,21 @@
     }
     if (act("finder")) { act("finder").querySelector("span").textContent = it.path ? it.path.split("/").slice(-2).join("/") : "原文件"; act("finder").onclick = () => { navigator.clipboard?.writeText(it.path || ""); toast("文件路径已复制（打包成 Mac 应用后改为直接在访达中显示）"); }; }
     if (act("first")) act("first").onclick = () => setWell("a", it, null, act("first"));
+    // Colab 放大到 1080p：原片、Flow 超分版都可以；成片按原片的媒体 ID 命名，自动挂回原片
+    if (it.d && (it.variant || it.res !== "1080p")) {
+      const parent = it.variant ? items.find(x => x.mediaId === it.parentId) : it;
+      const b = document.createElement("button"); b.className = "act"; b.dataset.a = "colab";
+      b.innerHTML = `<svg viewBox="0 0 18 18"><path d="M3 15V9M9 15V5M15 15V3"/><circle cx="15" cy="3" r="1.5"/></svg><b>Colab 放大到 1080p</b><span>Real-ESRGAN · 用少量 Colab 算力</span>`;
+      b.onclick = async () => {
+        b.querySelector("span").textContent = "检查 Colab 授权…";
+        let st_ = {}; try { st_ = await call("/api/colab/status"); } catch (e) {}
+        if (!st_.installed || st_.authorized === false) { b.querySelector("span").textContent = "Colab 还没授权"; return toast(st_.hint || "Colab 还没准备好"); }
+        b.querySelector("span").textContent = st_.balance != null ? `余额 ${st_.balance} 个算力单位` : "已授权";
+        await startJob({ kind: "colab", args: { asset_id: it.mediaId, media_id: parent?.flowId || it.flowId, height: 1080 } },
+          `Colab 1080p · ${it.t.slice(0, 10)}${it.variant ? "（" + it.variant + " 版）" : ""}`, 0, `Colab L4 · Real-ESRGAN realesr-general-x4v3 → 1080p`);
+      };
+      $("#det .acts").append(b);
+    }
   };
   async function loadMedia(born) {
     try {
