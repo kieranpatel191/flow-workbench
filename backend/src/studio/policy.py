@@ -221,7 +221,8 @@ class Policy:
             raise ValueError("花费不能是负数")
         self.store.add_ledger(source, task_id, credits, self.clock())
 
-    def check_spend(self, source: Source, credits: int | None) -> SpendDecision:
+    def check_spend(self, source: Source, credits: int | None, committed: int = 0) -> SpendDecision:
+        """committed：已批准或已提交、但还没记账的点数（在途），算进每日与每月额度。"""
         b = self.budget()
         hits: list[tuple[str, str]] = []
         # 终端拦不住：命中任何规则都只提醒；关闭终端提醒时直接放行
@@ -237,12 +238,13 @@ class Policy:
             return SpendDecision("allow", ())
         if source == "mcp" and not b.agent_spend_allowed:
             hits.append(("block", "已关闭「允许 Agent 花积分」"))
-        today = self.today_spent()
+        today = self.today_spent() + committed
         if today + credits > b.daily_cap:
-            need(b.over_daily, f"今天已花 {today} 点，这次 {credits} 点会超过每日上限 {b.daily_cap} 点")
+            held = f"（含进行中的 {committed} 点）" if committed else ""
+            need(b.over_daily, f"今天已花 {today} 点{held}，这次 {credits} 点会超过每日上限 {b.daily_cap} 点")
         if credits > b.approve_over and (source == "mcp" or (source == "app" and b.apply_to_app) or source == "term"):
             need("approve", f"单次 {credits} 点，超过批准门槛 {b.approve_over} 点")
-        month = self.month_spent()
+        month = self.month_spent() + committed
         if month + credits > b.monthly_cap:
             need("approve", f"本月已花 {month} 点，这次会超过每月预算 {b.monthly_cap} 点")
         elif month + credits >= MONTH_WARN_RATIO * b.monthly_cap:

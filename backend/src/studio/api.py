@@ -46,6 +46,15 @@ def gflow_db_path() -> Path:
     return get_settings().resolved_db_path()
 
 
+def _is_flow_refusal(error: Any) -> bool:
+    """gflow 把 Flow 的风控拒绝报成 waf-rejection（api/refusal.py），限流报成 rate-limit。"""
+    if not isinstance(error, dict):
+        return False
+    t = str(error.get("type") or "").lower()
+    d = str(error.get("detail") or "").lower()
+    return t.endswith("waf-rejection") or t.endswith("rate-limit") or "unusual activity" in d
+
+
 # ---------- 事件总线 ----------
 class Hub:
     def __init__(self) -> None:
@@ -110,6 +119,7 @@ class Studio:
         self.watcher = Watcher(self.reader)
         self.start_engine = start_engine
         self._bg: set[asyncio.Task[Any]] = set()
+        self._settled_tasks: set[str] = set()
 
     def _app_task_ids(self) -> set[str]:
         return {j.task_id for j in self.jobs.values() if j.task_id}
@@ -141,27 +151,34 @@ class Studio:
     async def _pump_watch(self) -> None:
         async for ev in self.watcher.events():
             self.hub.publish(ev)
-            if ev.type == "task.stage" and ev.task_id:
-                self._on_stage(ev)
+            self.on_task_event(ev)
 
-    def _on_stage(self, ev: Event) -> None:
-        to = ev.data.get("to")
-        job = next((j for j in self.jobs.values() if j.task_id == ev.task_id), None)
-        # Flow 判定异常活动而拒绝：进入冷却（规则见 policy.record_rejection）
-        err = (self._task(ev.task_id) or {}).get("error") or {}
-        if to == "failed" and "unusual" in json.dumps(err).lower():
+    def on_task_event(self, ev: Event) -> None:
+        """任务第一次出现（可能已经是终态）或阶段变化时，处理冷却与记账。"""
+        if ev.type not in ("task.created", "task.stage") or not ev.task_id:
+            return
+        task = ev.data.get("task") or {}
+        stage = task.get("stage")
+        if stage not in TERMINAL_STAGES or ev.task_id in self._settled_tasks:
+            return
+        self._settled_tasks.add(ev.task_id)
+        if stage == "failed" and _is_flow_refusal(task.get("error")):
+            # Flow 判定异常活动（gflow 的 waf-rejection / rate-limit）：进入冷却，绝不连续重试
             self.policy.record_rejection()
-            self.emit("pace.cooldown", active=True)
-        # 只给工作台自己的、确实完成的任务记账；终端和 MCP 的花费由 watch 侧另行统计（第二段）
-        if job and to == "done" and not job.spent_recorded and job.credits_est:
-            self.policy.record_spend("app", job.task_id or job.id, job.credits_est)
-            job.spent_recorded = True
+            self.emit("pace.cooldown", active=True, left_s=self.policy.cooldown_left())
+        job = next((j for j in self.jobs.values() if j.task_id == ev.task_id), None)
+        if not job or job.spent_recorded or not job.credits_est:
+            return
+        # 完成的记账；失败或结果不明但「可能已扣点」的也按预估记账（宁多记，不漏记）
+        if stage == "done" or (stage in ("failed", "unknown") and task.get("may_have_spent") is not False):
+            self.policy.record_spend("app", ev.task_id, job.credits_est)
+        job.spent_recorded = True  # 已结算：不再算在途
 
-    def _task(self, task_id: str | None) -> dict[str, Any] | None:
-        for t in self.watcher.latest():
-            if t.id == task_id:
-                return dataclasses.asdict(t)
-        return None
+    def committed(self, exclude: str | None = None) -> int:
+        """已批准或已交出、还没结算的点数。"""
+        live = ("waiting_pace", "dispatching", "dispatched")
+        return sum(j.credits_est or 0 for j in self.jobs.values()
+                   if j.id != exclude and j.state in live and not j.spent_recorded)
 
     # ----- 工作台发起的生成 -----
     def submit(self, body: GenerateIn) -> Job:
@@ -197,8 +214,8 @@ class Studio:
         await asyncio.sleep(max(0.0, job.undo_until - time.time()))
         if job.state == "undone":
             return
-        # 2) 预算与批准
-        d = self.policy.check_spend("app", job.credits_est)
+        # 2) 预算与批准（在途的点数算进去，防止几个请求一起把每日上限冲破）
+        d = self.policy.check_spend("app", job.credits_est, committed=self.committed(exclude=job.id))
         if d.action == "block":
             job.state, job.reason = "rejected", "；".join(d.reasons)
             self.emit("job.rejected", job.id, reasons=list(d.reasons))
@@ -211,14 +228,22 @@ class Studio:
                 job.state, job.reason = "rejected", "你拒绝了"
                 self.emit("job.rejected", job.id, reasons=["你拒绝了"])
                 return
-        # 3) 节奏
+        # 3) 节奏。判定通过后立刻占位记一次提交（在任何 await 之前），避免两个请求同时通过
+        job.state = "waiting_pace"
         while True:
             p = self.policy.check_pace("app")
             if p.ok:
+                self.policy.record_submission("app", job.id)
                 break
-            job.state, job.reason = "waiting_pace", p.reason
+            job.reason = p.reason
             self.emit("pace.wait", job.id, wait_s=p.wait_s, reason=p.reason, cooling=p.cooling)
             await asyncio.sleep(min(max(p.wait_s, 1), 5))
+        # 等节奏期间可能跨了天、改了设置或关了开关：交出前再查一次，只认「拦下」
+        final = self.policy.check_spend("app", job.credits_est, committed=self.committed(exclude=job.id))
+        if final.action == "block":
+            job.state, job.reason = "rejected", "；".join(final.reasons)
+            self.emit("job.rejected", job.id, reasons=list(final.reasons))
+            return
         # 4) 交给 gflow
         job.state = "dispatching"
         try:
@@ -234,7 +259,6 @@ class Studio:
             self.emit("job.error", job.id, error=job.reason)
             return
         job.task_id, job.state = task_id, "dispatched"
-        self.policy.record_submission("app", task_id)
         self.emit("job.dispatched", job.id, task_id=task_id)
 
     # ----- 快照 -----

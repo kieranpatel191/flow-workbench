@@ -38,11 +38,15 @@ class FakeReader:
 
 
 @pytest.fixture
-def studio(monkeypatch):
+async def studio(monkeypatch):
     monkeypatch.setattr(api, "UNDO_WINDOW_S", 0.05)
     pol = Policy(PolicyStore(":memory:"))
     s = Studio(engine=FakeEngine(), policy=pol, reader=FakeReader(), start_engine=False)  # type: ignore[arg-type]
-    return s
+    yield s
+    # 收尾：取消还在等节奏或等批准的后台请求，免得拖住下一个测试
+    for t in list(s._bg):
+        t.cancel()
+    await asyncio.gather(*s._bg, return_exceptions=True)
 
 
 async def _settle(s: Studio, job_id: str, states: set[str], timeout: float = 2.0) -> str:
@@ -101,3 +105,61 @@ async def test_second_submit_waits_for_pace(studio):
     b = studio.submit(GenerateIn(args={"prompt": "b"}, credits_est=1))
     assert await _settle(studio, b.id, {"waiting_pace"}) == "waiting_pace"
     assert len(studio.engine.calls) == 1
+
+
+# ---------- 审查后补的：积分安全 ----------
+from studio.models import Event  # noqa: E402
+
+
+def _ev(type_: str, task_id: str, **task: Any) -> Event:
+    return Event(type=type_, at="2026-11-30T00:00:00Z", task_id=task_id, data={"task": {"id": task_id, **task}})
+
+
+async def test_inflight_credits_count_toward_daily_cap(studio):
+    """两个请求同时在途：第二个要把第一个的点数算进每日上限。"""
+    studio.policy.set_budget(BudgetSettings(daily_cap=30))
+    a = studio.submit(GenerateIn(args={"prompt": "a"}, credits_est=20))
+    await _settle(studio, a.id, {"dispatched"})
+    b = studio.submit(GenerateIn(args={"prompt": "b"}, credits_est=20))
+    assert await _settle(studio, b.id, {"awaiting_approval"}) == "awaiting_approval"
+
+
+async def test_concurrent_submits_do_not_both_pass_pace(studio):
+    a = studio.submit(GenerateIn(args={"prompt": "a"}, credits_est=1))
+    b = studio.submit(GenerateIn(args={"prompt": "b"}, credits_est=1))
+    await asyncio.sleep(0.3)
+    assert len(studio.engine.calls) == 1
+    assert {a.state, b.state} == {"dispatched", "waiting_pace"}
+
+
+async def test_spend_recorded_when_first_seen_already_done(studio):
+    a = studio.submit(GenerateIn(args={"prompt": "a"}, credits_est=8))
+    await _settle(studio, a.id, {"dispatched"})
+    studio.on_task_event(_ev("task.created", a.task_id, stage="done", may_have_spent=True))
+    assert studio.policy.today_spent() == 8
+    studio.on_task_event(_ev("task.stage", a.task_id, stage="done", may_have_spent=True))
+    assert studio.policy.today_spent() == 8          # 不重复记账
+    assert studio.committed() == 0                   # 已结算，不再算在途
+
+
+async def test_failed_after_submit_is_recorded_conservatively(studio):
+    a = studio.submit(GenerateIn(args={"prompt": "a"}, credits_est=8))
+    await _settle(studio, a.id, {"dispatched"})
+    studio.on_task_event(_ev("task.stage", a.task_id, stage="unknown", may_have_spent=None))
+    assert studio.policy.today_spent() == 8
+
+
+async def test_failed_before_submit_is_not_charged(studio):
+    a = studio.submit(GenerateIn(args={"prompt": "a"}, credits_est=8))
+    await _settle(studio, a.id, {"dispatched"})
+    studio.on_task_event(_ev("task.stage", a.task_id, stage="failed", may_have_spent=False))
+    assert studio.policy.today_spent() == 0 and studio.committed() == 0
+
+
+async def test_waf_rejection_starts_cooldown(studio):
+    studio.on_task_event(_ev("task.stage", "x", stage="failed", may_have_spent=False,
+                             error={"type": "https://gflow-cli.dev/errors/waf-rejection", "detail": "403"}))
+    assert studio.policy.check_pace("app").cooling
+    studio.policy.end_cooldown()
+    studio.on_task_event(_ev("task.stage", "y", stage="failed", error={"type": "https://gflow-cli.dev/errors/bad-input"}))
+    assert not studio.policy.check_pace("app").cooling
