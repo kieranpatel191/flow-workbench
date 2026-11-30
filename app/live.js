@@ -98,6 +98,7 @@
   function setStage(t, stage, extra) {
     if (!t) return;
     if (extra?.step) t.step = extra.step;
+    if (extra?.media_ids?.length) t.mediaIds = extra.media_ids;   // 分镜靠它找到这一镜的成片
     const prev = t.stage; t.stage = stage;
     if (stage === "done" && extra?.step && prev !== "done") t.notes.push({ at: L_DONE, c: "ok", k: "cancelled", text: "完成：" + extra.step });
     const i = STAGE_I[stage];
@@ -421,6 +422,73 @@
   for (let i = CMDS.length - 1; i >= 0; i--) if (!keep.has(CMDS[i].n)) CMDS.splice(i, 1);
   const bal = CMDS.find(c => c.n === "查看积分余额"); if (bal) bal.f = async () => { await loadCredits(true); toast("余额 " + nf(balance) + " 点，刚读取"); };
   CMDS.push({ n: "延长选中的视频", c: "gflow video extend <media-id>", k: "", f: () => { const b = $('#det .act[data-a="ext"]'); b ? b.click() : toast("先在作品里选中一条原片视频"); } });
+
+  // ---------- 分镜：逐镜生成，上一镜的末帧自动成为下一镜的首帧 ----------
+  const navStory = $("#navStory"); if (navStory) { navStory.hidden = false; const n = navStory.querySelector(".n"); if (n) n.textContent = ""; }
+  shots.length = 0;
+  const shotCost = s => MODELS["omni-1.2-flash"].price(s.d, st.res);
+  const _renderStory = renderStory;
+  renderStory = function () {
+    _renderStory();
+    const tot = shots.reduce((a, s) => a + s.d, 0), c = shots.reduce((a, s) => a + shotCost(s), 0);
+    $("#sbMeta").textContent = shots.length ? `${shots.length} 镜 · ${tot} 秒 · 预估 ${c} 点（Omni 1.2 Flash · ${st.res}，以核价为准）` : "还没有镜头：点「添加镜头」，或在作品上右键「加入分镜」";
+    $("#sbCmd").innerHTML = "上一镜完成后在本地抓末帧，作为下一镜的首帧（图生视频）；连线设为「硬切」的镜头单独文生视频。每一镜都照常走撤回、预算、节奏与核价上限，任何一镜失败就停下。";
+    $$("#sbTrack .shot").forEach(el => {
+      const i = +el.dataset.i, s = shots[i], span = el.querySelector(".no span");
+      if (!span || sbRunning) return;
+      span.style.cursor = "pointer"; span.title = "点一下换时长";
+      span.onclick = e => { e.stopPropagation(); const opts = [4, 6, 8, 10]; s.d = opts[(opts.indexOf(s.d) + 1) % opts.length] || 6; renderStory(); };
+    });
+    $$("#sbTrack .shot").forEach(el => {
+      const s = shots[+el.dataset.i]; const frs = el.querySelectorAll(".fr .art");
+      if (s.fromThumb && frs[0]) frs[0].outerHTML = `<img class="art" src="${s.fromThumb}" alt="" style="width:100%;height:100%;object-fit:cover">`;
+      if (s.outThumb && frs[1]) frs[1].outerHTML = `<img class="art" src="${s.outThumb}" alt="" style="width:100%;height:100%;object-fit:cover">`;
+    });
+    $("#sbRun").disabled = sbRunning || !shots.length;
+  };
+  const waitEnd = t => new Promise(res => { const iv = setInterval(() => { if (t.end) { clearInterval(iv); res(t.end); } }, 800); });
+  async function runStory() {
+    if (sbRunning || !shots.length) return;
+    if (shots.some(s => !s.p || s.p.startsWith("新镜头"))) return toast("每一镜都要写提示词：点镜头卡片里的文字直接改");
+    sbRunning = true; $("#sbRun").textContent = "串联生成中…"; shots.forEach(s => { s.done = false; s.prog = 0; s.outAsset = null; s.outThumb = null; });
+    log("app", `分镜串联开始：${shots.length} 镜，预估 ${shots.reduce((a, s) => a + shotCost(s), 0)} 点`);
+    let prevAsset = null, ok = true;
+    for (let i = 0; i < shots.length && ok; i++) {
+      const s = shots[i]; s.run = true; renderStory();
+      const args = { prompt: s.p, aspect: st.ar, model: "omni-1.2-flash", duration: s.d, resolution: st.res, count: 1, max_credits: Math.max(st.cap, shotCost(s)) };
+      const seedAsset = i > 0 && links[i - 1] ? prevAsset : s.fromAsset;
+      if (seedAsset) {
+        try { const fr = await post(`/api/media/${seedAsset}/frame?at=last`); args.mode = "i2v"; args.initial_frame = fr.path; s.fromThumb = fr.url; }
+        catch (e) { toast(`第 ${i + 1} 镜抓首帧失败：${e.message}`); ok = false; break; }
+      } else args.mode = "t2v";
+      renderStory();
+      const t = await startJob({ kind: "video", args }, `分镜 第 ${i + 1} 镜`, shotCost(s), `gflow video ${args.mode} "${s.p.slice(0, 20)}…" --duration ${s.d} --resolution ${st.res}`);
+      if (!t) { ok = false; break; }
+      t.onTick = () => { s.prog = t.end ? 1 : ({ queued: .05, preparing: .2, submitted: .35, generating: .35 + .6 * (t.prog || 0) }[t.stage] || 0); const b = $(`#sbTrack .shot[data-i="${i}"] .bar i`); if (b) b.style.width = s.prog * 100 + "%"; };
+      const end = await waitEnd(t);
+      s.run = false;
+      if (end !== "done") { ok = false; log("app", `第 ${i + 1} 镜没有完成（${ZH[end] || end}），分镜停在这里，后面的不再生成`, "bad"); break; }
+      await loadMedia(false);
+      const out = items.find(x => !x.variant && (t.mediaIds || []).includes(x.flowId));
+      if (!out) { ok = false; log("app", `第 ${i + 1} 镜完成了，但在媒体库里没找到成片，后面的不再生成`, "bad"); break; }
+      s.done = true; s.outAsset = out.mediaId; s.outThumb = out.thumb; prevAsset = out.mediaId;
+      if (i < shots.length - 1 && links[i]) log("app", `第 ${i + 1} 镜末帧交给第 ${i + 2} 镜做首帧`, "ok");
+      renderStory();
+    }
+    sbRunning = false; $("#sbRun").textContent = "一键串联生成"; renderStory();
+    if (ok) { toast("分镜全部完成"); haptic(innerWidth / 2, innerHeight / 2, "分镜完成"); }
+  }
+  $("#sbRun").onclick = runStory;
+  // 作品右键「加入分镜」：以这条的末帧作为新镜头的首帧，提示词留空等你写
+  const _push = shots.push.bind(shots);
+  shots.push = function (...xs) {
+    xs.forEach(x => {
+      if (!x.p || x.p.startsWith("新镜头")) return;            // 「添加镜头」新建的空镜头
+      const it = items.find(i => i.mediaId && i.seed === x.seed && i.p === x.p);
+      if (it) { x.fromAsset = it.mediaId; x.fromThumb = it.thumb; x.p = ""; }
+    });
+    return _push(...xs);
+  };
 
   // ---------- 开场 ----------
   clearWell("a");
