@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from datetime import datetime
 
 STAGE_ZH = {"queued": "排队", "preparing": "准备", "submitted": "已提交", "generating": "生成中",
             "done": "完成", "failed": "失败", "cancelled": "已取消", "unknown": "结果不明"}
@@ -41,7 +42,8 @@ async def _watch(interval: float) -> None:
                 msg = f"新任务 · {STAGE_ZH.get(t.stage, t.stage) if t else ''}"
             else:
                 msg = ev.type
-            print(f"{ev.at[11:19]}  {src:<4} {ev.task_id or '':<14.14} {label:<32.32} {msg}", flush=True)
+            hhmmss = datetime.fromisoformat(ev.at.replace("Z", "+00:00")).astimezone().strftime("%H:%M:%S")
+            print(f"{hhmmss}  {src:<4} {ev.task_id or '':<14.14} {label:<32.32} {msg}", flush=True)
     finally:
         reader.close()
 
