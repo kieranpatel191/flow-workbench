@@ -1,0 +1,33 @@
+[project]
+name = "flow-studio"
+version = "0.1.0"
+description = "Flow 工作台后端：以 gflow-cli 为引擎，统一三个入口的任务、节奏与预算"
+requires-python = ">=3.11"
+dependencies = [
+  # 引擎：只走它的公开接口（CLI --json、MCP 工具、只读数据库）。升级走「试装→核对→切换」
+  "gflow-cli==0.109.0",
+  "fastapi>=0.115.0",
+  "uvicorn[standard]>=0.34.0",
+  "sse-starlette>=2.0.0",
+]
+
+[project.scripts]
+studio = "studio.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.27",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/studio"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
