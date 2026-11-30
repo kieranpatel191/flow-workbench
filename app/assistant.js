@@ -25,7 +25,8 @@
   const AV = { agy: "A", claude: "C", codex: "X", dsh: "D", gemini: "G", kimi: "K", qwen: "Q", opencode: "O", "cursor-agent": "Cu", traecli: "T" };
   const TOOL_ZH = { flow_status: "看额度", flow_quote: "核价", flow_generate_video: "生成视频", flow_generate_image: "生图",
     flow_job: "查进度", flow_media: "翻作品", flow_grab_frame: "抓帧", Read: "看图" };
-  const toolName = n => { const k = String(n || "").replace(/^mcp__flow-studio__/, "").replace(/^flow-studio[._]/, ""); return TOOL_ZH[k] || k || "工具"; };
+  // 各家写法不同：mcp__flow-studio__flow_quote（Claude）/ Run mcp_flow-studio_flow_quote（Antigravity）/ flow_quote（Codex）
+  const toolName = n => { const raw = String(n || ""), m = raw.match(/flow_(?:status|quote|generate_video|generate_image|job|media|grab_frame)/); const k = m ? m[0] : raw; return TOOL_ZH[k] || k || "工具"; };
 
   async function api(url, opt) { return FS.call(url, opt); }
   const put = (u, b) => api(u, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(b || {}) });
