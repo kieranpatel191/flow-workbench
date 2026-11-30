@@ -133,6 +133,10 @@ class PolicyStore:
         ).fetchone()
         return int(row["total"])
 
+    def ledger_task_ids(self, source: str) -> list[str]:
+        rows = self._conn.execute("SELECT task_id FROM ledger WHERE source = ? ORDER BY at", (source,)).fetchall()
+        return [str(r[0]) for r in rows]
+
     def add_ledger(self, source: str, task_id: str, credits: int, at: float) -> None:
         with self._conn:
             self._conn.execute(

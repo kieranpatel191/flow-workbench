@@ -134,3 +134,41 @@ def test_hidden_set_persists(tmp_path):
     assert "x" in HiddenSet(p)
     h.discard("x")
     assert "x" not in HiddenSet(p)
+
+
+def test_app_task_ids_survive_restart(tmp_path):
+    from studio.api import IdSet
+    p = tmp_path / "app_tasks.json"
+    a = IdSet(p, limit=3)
+    for x in ["t1", "t2", "t3", "t4"]:
+        a.add(x)
+    b = IdSet(p, limit=3)
+    assert list(b) == ["t2", "t3", "t4"] and "t1" not in b
+
+
+async def test_dispatched_job_is_remembered_as_app(monkeypatch):
+    import asyncio
+
+    import studio.api as api
+    from studio.api import GenerateIn
+
+    monkeypatch.setattr(api, "UNDO_WINDOW_S", 0.01)
+
+    class QueueEngine(RecEngine):
+        async def call(self, tool, args=None, **_):
+            return ToolResult(ok=True, data={"status": "pending", "task_id": "q-123"}, text="")
+
+    s = Studio(engine=QueueEngine(), policy=Policy(PolicyStore(":memory:")), reader=NoReader(),  # type: ignore[arg-type]
+               media=FakeMedia(), start_engine=False)  # type: ignore[arg-type]
+    job = s.submit(GenerateIn(kind="image", args={"prompt": "x"}, credits_est=0))
+    for _ in range(200):
+        if job.state in ("dispatched", "error"):
+            break
+        await asyncio.sleep(0.01)
+    for t in list(s._bg):
+        t.cancel()
+    assert job.state == "dispatched"
+    # 重启后（新的 Studio 实例）仍然知道这是工作台发起的
+    s2 = Studio(engine=RecEngine(), policy=Policy(PolicyStore(":memory:")), reader=NoReader(),  # type: ignore[arg-type]
+                media=FakeMedia(), start_engine=False)  # type: ignore[arg-type]
+    assert "q-123" in s2._app_task_ids()

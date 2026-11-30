@@ -76,33 +76,46 @@ def _is_flow_refusal(error: Any) -> bool:
 
 
 # ---------- 事件总线 ----------
-class HiddenSet:
-    """收进废纸篓的作品 ID，存成一个小 JSON 文件。"""
+class IdSet:
+    """一组 ID，存成一个小 JSON 文件（按加入顺序，最多保留 limit 个）。"""
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
+    def __init__(self, path: Path, limit: int = 5000) -> None:
+        self.path, self.limit = path, limit
         try:
-            self._ids = set(json.loads(path.read_text(encoding="utf-8")))
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            self._ids: dict[str, None] = dict.fromkeys(str(x) for x in raw) if isinstance(raw, list) else {}
         except (OSError, ValueError):
-            self._ids = set()
+            self._ids = {}
 
     def __contains__(self, x: object) -> bool:
         return x in self._ids
 
+    def __iter__(self):
+        return iter(list(self._ids))
+
     def _save(self) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(sorted(self._ids)), encoding="utf-8")
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(list(self._ids)[-self.limit:]), encoding="utf-8")
+            tmp.replace(self.path)
         except OSError:
             pass
 
     def add(self, x: str) -> None:
-        self._ids.add(x)
+        if x in self._ids:
+            return
+        self._ids[x] = None
+        if len(self._ids) > self.limit:
+            self._ids = dict.fromkeys(list(self._ids)[-self.limit:])
         self._save()
 
     def discard(self, x: str) -> None:
-        self._ids.discard(x)
-        self._save()
+        if self._ids.pop(x, 1) is None:
+            self._save()
+
+
+HiddenSet = IdSet   # 收进废纸篓的作品 ID
 
 
 class Hub:
@@ -299,6 +312,10 @@ class Studio:
         self.frames = Frames(studio_home() / "frames")
         self.projects = ProjectsReader(gflow_db_path())
         self.hidden = HiddenSet(studio_home() / "hidden.json")   # 收进废纸篓的作品，媒体库里不再显示
+        self.app_ids = IdSet(studio_home() / "app_tasks.json")   # 工作台发起过的 gflow 任务：重启后仍标成「工作台」
+        with contextlib.suppress(Exception):   # 名单落盘之前就记过账的旧任务，从账本补回来
+            for tid in self.policy.store.ledger_task_ids("app"):
+                self.app_ids.add(tid)
         if hasattr(self.media, "hidden"):
             self.media.hidden = self.hidden
         self._char_cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -307,7 +324,7 @@ class Studio:
         self._settled_tasks: set[str] = set()
 
     def _app_task_ids(self) -> set[str]:
-        return {j.task_id for j in self.jobs.values() if j.task_id}
+        return {j.task_id for j in self.jobs.values() if j.task_id} | set(getattr(self, "app_ids", ()))
 
     def emit(self, type_: str, task_id: str | None = None, /, **data: Any) -> None:
         # 前两个参数只能按位置传：事件数据里常有名为 task_id 的字段，不能和它撞名
@@ -326,7 +343,13 @@ class Studio:
                 self.emit("engine.status", running=True, version=await self.engine.version())
             except EngineError as e:
                 self.emit("engine.status", running=False, error=str(e))
+            self._spawn(self._warm_balance())
         self._spawn(self._pump_watch())
+
+    async def _warm_balance(self) -> None:
+        """启动时先读一次余额（只读，不扣点），界面打开就能看到。"""
+        with contextlib.suppress(Exception):
+            await self.quoter.balance(refresh=True)
 
     async def stop(self) -> None:
         for t in list(self._bg):
@@ -462,6 +485,7 @@ class Studio:
             self.emit("job.error", job.id, error=job.reason)
             return
         job.task_id, job.state = task_id, "dispatched"
+        self.app_ids.add(str(task_id))
         self.emit("job.dispatched", job.id, task_id=task_id)
 
     async def _run_sync_tool(self, job: Job) -> None:

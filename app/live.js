@@ -126,10 +126,10 @@
   const shortId = t => (t.taskId || t.id).slice(0, 6);
   const kindLabel = k => ({ t2v: "文生视频", i2v: "图生视频", r2v: "参考图生视频", t2i: "生图", i2i: "以图生图", extend: "延长", edit: "改视频", upscale: "超分", video: "视频", image: "生图" }[k] || k);
 
-  function fromTaskView(tv, isNew) {
+  function fromTaskView(tv, isNew, fromHistory) {
     let t = byTask.get(tv.id);
     if (!t) {
-      if (tv.source === "app") return;                       // 工作台自己的请求由 job 事件建卡
+      if (tv.source === "app" && !fromHistory) return;       // 工作台自己的新请求由 job 事件建卡；打开页面时的历史照常列出
       const group = ["t2i", "i2i"].includes(tv.kind) ? "image" : "video";
       t = liveTask({ src: tv.source, label: `${kindLabel(tv.kind)}${tv.prompt_preview ? " · " + tv.prompt_preview.slice(0, 14) : ""}`, creditsShow: "—", taskId: tv.id, kindGroup: group,
         cmd: tv.source === "term" ? `终端：gflow ${tv.kind} …` : `MCP：gflow_generate_${group}(mode="${tv.kind}")` });
@@ -137,6 +137,7 @@
       if (isNew) log(tv.source, `#${shortId(t)} 新任务：${kindLabel(tv.kind)}`);
     }
     setStage(t, tv.stage, tv);
+    if (fromHistory && tv.stage === "done") addNextShot(t);   // 历史里完成的视频也能直接接着拍
   }
 
   async function onDone(t) {
@@ -323,15 +324,23 @@
   }
   async function refreshState() {
     try {
+      const prevBud = JSON.stringify(S?.budget);
       S = await call("/api/state"); syncLocalFromServer(); govRender(); budRender(); $(".offline")?.remove();
+      if (JSON.stringify(S.budget) !== prevBud) renderCost();   // 额度变了，费用旁的提醒跟着变
       const on = !!S.engine?.running, lbl = $("#conn .lbl"); if (lbl) lbl.textContent = on ? "gflow 已连接 ·" : "gflow 未运行 ·";
       $("#conn")?.classList.toggle("off", !on);
     }
     catch (e) { /* 断线提示由事件流负责 */ }
   }
+  // 余额：读不到（引擎刚启动、Flow 页面忙）就隔一会儿再读，直到读到为止
+  let credRetry = null, credTries = 0;
   async function loadCredits(refresh) {
-    try { const r = await call(`/api/credits?refresh=${!!refresh}`); if (r.credits != null) { balance = r.credits; $("#bal").textContent = nf(r.credits); $("#balTop").textContent = nf(r.credits); } } catch (e) {}
+    clearTimeout(credRetry);
+    let ok = false;
+    try { const r = await call(`/api/credits?refresh=${!!refresh}`); if (r.credits != null) { ok = true; credTries = 0; balance = r.credits; $("#bal").textContent = nf(r.credits); $("#balTop").textContent = nf(r.credits); } } catch (e) {}
+    if (!ok) credRetry = setTimeout(() => loadCredits(false), [5, 15, 30, 60][Math.min(credTries++, 3)] * 1000);
   }
+  setInterval(() => loadCredits(false), 5 * 60 * 1000);
   async function loadSettings() { await refreshState(); }
 
   // 设置窗口：关闭时把改动写回后端
@@ -637,7 +646,10 @@
     const cap = S.budget.settings.daily_cap, used = S.budget.today, c = st.quoted ?? cost();
     if (c == null || !cap || used + c < cap * 0.8) return;
     const left = Math.max(0, cap - used), one360 = MODELS["omni-1.2-flash"].price(st.dur, "360p") * st.n;
-    const tip = st.res === "360p" || !mm().res ? `今天还剩 ${left} 点` : `今天还剩 ${left} 点 · 改 360p 每次只要 ${one360} 点，还能出 ${Math.floor(left / one360)} 次`;
+    const n360 = Math.floor(left / one360);
+    const tip = left < c && (st.res === "360p" || !mm().res || !n360) ? `今天还剩 ${left} 点，不够这一次 · 要继续可在设置里调高每日上限`
+      : st.res === "360p" || !mm().res ? `今天还剩 ${left} 点`
+      : `今天还剩 ${left} 点 · 改 360p 每次只要 ${one360} 点，还能出 ${n360} 次`;
     $("#costTag").insertAdjacentHTML("beforeend", `<span class="note" style="margin-left:6px;color:var(--warn)">${tip}</span>`);
   };
 
@@ -915,7 +927,7 @@
   refreshState(); loadCredits(false); loadMedia(false);
   call("/api/state").then(s => {
     const recent = s.tasks.slice(0, 12).reverse();
-    recent.forEach(tv => fromTaskView(tv, false));
+    recent.forEach(tv => fromTaskView(tv, false, true));
     log("app", `已连接工作台后端 · gflow ${s.engine.running ? "运行中" : "未运行"} · 近期任务 ${s.tasks.length} 个`, s.engine.running ? "ok" : "bad");
   }).catch(() => log("app", "连不上工作台后端", "bad"));
   connect();
