@@ -360,7 +360,7 @@
       const known = new Set(items.map(i => i.mediaId));
       items = list.filter(m => m.exists).reverse().map(m => ({
         mediaId: m.id, flowId: m.variant ? null : m.media_id, variant: m.variant || null, parentId: m.parent_id || null, seed: hashSeed(m.id), t: m.prompt_preview ? m.prompt_preview.slice(0, 16) : (m.kind === "video" ? "视频" : "图片"),
-        d: m.kind === "video" ? Math.max(1, Math.round(m.duration_s || 4)) : 0, src: (m.command || "").startsWith("worker") ? "mcp" : "term", proj: "all",
+        d: m.kind === "video" ? Math.max(1, Math.round(m.duration_s || 4)) : 0, src: (m.command || "").startsWith("worker") ? "mcp" : "term", proj: m.project_id || "none",
         p: m.prompt_preview || "", model: m.model || "—", res: m.kind === "video" ? "" : "图片", c: null, created: m.created_at, path: m.path, thumb: `/api/media/${m.id}/thumb?w=480`, born: born && !known.has(m.id) }));
       renderWall();
       $("#nAll").textContent = items.length;
@@ -490,7 +490,77 @@
     return _push(...xs);
   };
 
+  // ---------- 项目分组：侧栏列出真实的 Flow 项目，点击按项目筛选作品 ----------
+  let projects = [];
+  async function loadProjects() {
+    try { projects = await call("/api/projects"); } catch (e) { projects = []; }
+    const grp = $$(".grp").find(g => g.querySelector(".grp-h")?.textContent.trim().startsWith("项目"));
+    if (!grp) return;
+    const box = grp.querySelector(".grp-b > div");
+    grp.hidden = !projects.length;
+    box.innerHTML = projects.map(p => `<button class="nv" data-proj="${esc(p.id)}"><svg viewBox="0 0 16 16"><path d="M2 4.5h4l1.5 1.5H14v6.5H2z"/></svg><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.title)}</span><span class="n">${p.count}</span></button>`).join("");
+    box.querySelectorAll(".nv").forEach(n => n.onclick = () => {
+      filt.proj = n.dataset.proj; setView("create"); applyFilter();
+      $$(".nv[data-proj]").forEach(x => x.classList.toggle("on", x === n));
+    });
+  }
+  const _applyFilter = applyFilter;
+  applyFilter = function () {
+    _applyFilter();
+    if (filt.proj !== "all" && $("#story").hidden) {
+      const p = projects.find(x => x.id === filt.proj);
+      $("#ttlB").textContent = p ? p.title : "项目";
+      $("#ttlS").textContent = items.filter(i => i.proj === filt.proj).length + " 个作品";
+    }
+  };
+  const allNav = $('.nv[data-proj="all"]'); if (allNav) allNav.onclick = () => { filt.proj = "all"; setView("create"); applyFilter(); $$(".nv[data-proj]").forEach(x => x.classList.toggle("on", x === allNav)); };
+
+  // ---------- 角色：列出、新建，提示词里 @ 引用真实角色 ----------
+  let characters = [];
+  const curProject = () => (filt.proj !== "all" ? filt.proj : projects[0]?.id) || null;
+  async function loadCharacters(refresh) {
+    const pid = curProject(); if (!pid) { characters = []; return { items: [] }; }
+    try {
+      const r = await call(`/api/characters?project=${encodeURIComponent(pid)}${refresh ? "&refresh=true" : ""}`);
+      characters = Array.isArray(r) ? r : (r.items || []);
+      return r;
+    } catch (e) { characters = []; return { items: [], error: { detail: e.message } }; }
+  }
+  const charNav = $$(".nv").find(n => n.textContent.trim().startsWith("角色"));
+  if (charNav) { charNav.hidden = false; const n = charNav.querySelector(".n"); if (n) n.textContent = ""; charNav.onclick = () => openCharacters(); }
+  async function openCharacters() {
+    const W = $("#sheetWrap");
+    $("#sheet").innerHTML = `<div class="who"><span class="src app" style="width:34px;height:34px;border-radius:10px">${SRCI.app}</span><div><h3 id="shT">角色</h3><span>同一项目里，提示词写 @名字，脸和声音保持一致</span></div></div>
+      <div id="charList" class="note">正在从 Flow 读取角色（可能会短暂弹出 Chrome 窗口）…</div>
+      <div class="row"><button class="btn" id="chClose">关闭 <kbd>Esc</kbd></button><button class="btn" id="chRefresh">刷新</button><span class="sp" style="flex:1"></span><button class="btn pri" id="chNew">用选中的图片新建角色</button></div>`;
+    W.classList.add("on");
+    const close = () => { W.classList.remove("on"); document.removeEventListener("keydown", escH, true); };
+    const escH = e => { if (e.key === "Escape") { e.stopPropagation(); close(); } }; document.addEventListener("keydown", escH, true);
+    $("#chClose").onclick = close;
+    const paint_ = r => {
+      const L = $("#charList");
+      if (r.error) { L.innerHTML = `<span style="color:var(--bad)">没读到角色：${esc(r.error.detail || r.error.type || "")}</span>`; return; }
+      L.innerHTML = characters.length ? characters.map(c => `<div class="row" style="gap:10px;padding:4px 0"><span class="ava" style="width:28px;height:28px;background:var(--fill2)"></span><b>@${esc(c.name)}</b><span class="note">${esc(c.voice || "")}</span></div>`).join("") : "这个项目还没有角色。";
+    };
+    paint_(await loadCharacters(false));
+    $("#chRefresh").onclick = async () => { $("#charList").textContent = "刷新中…"; paint_(await loadCharacters(true)); };
+    $("#chNew").onclick = async () => {
+      const it = sel?._it;
+      if (!it || it.d || !it.path) return toast("先在作品里选中一张图片（不是视频），用它当角色头像");
+      const pid = curProject(); if (!pid) return toast("还没有 Flow 项目");
+      const name = (prompt("角色名字（提示词里写 @名字 引用）") || "").trim();
+      if (!name) return;
+      close();
+      await startJob({ kind: "character", args: { project: pid, name, image: it.path } }, `新建角色 @${name}`, 0, `gflow character create --name "${name}" --image …`);
+      log("app", `新建角色 @${name}：会在 Flow 里生成参考图，可能弹出 Chrome 窗口`);
+    };
+  }
+  // 提示词里的 @：用真实角色名单（设计稿里是示例名单）
+  CHARS.length = 0;
+  const refreshChars = async () => { await loadCharacters(false); CHARS.length = 0; characters.forEach(c => CHARS.push([c.name, c.voice || "角色", "#8e9efc"])); };
+
   // ---------- 开场 ----------
+  loadProjects().then(refreshChars);
   clearWell("a");
   refreshState(); loadCredits(false); loadMedia(false);
   call("/api/state").then(s => {
