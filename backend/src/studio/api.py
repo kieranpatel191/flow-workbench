@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
@@ -76,6 +76,35 @@ def _is_flow_refusal(error: Any) -> bool:
 
 
 # ---------- 事件总线 ----------
+class HiddenSet:
+    """收进废纸篓的作品 ID，存成一个小 JSON 文件。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        try:
+            self._ids = set(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            self._ids = set()
+
+    def __contains__(self, x: object) -> bool:
+        return x in self._ids
+
+    def _save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(sorted(self._ids)), encoding="utf-8")
+        except OSError:
+            pass
+
+    def add(self, x: str) -> None:
+        self._ids.add(x)
+        self._save()
+
+    def discard(self, x: str) -> None:
+        self._ids.discard(x)
+        self._save()
+
+
 class Hub:
     def __init__(self) -> None:
         self._subs: set[asyncio.Queue[Event]] = set()
@@ -269,6 +298,9 @@ class Studio:
         self.quoter = quoter or Quoter()
         self.frames = Frames(studio_home() / "frames")
         self.projects = ProjectsReader(gflow_db_path())
+        self.hidden = HiddenSet(studio_home() / "hidden.json")   # 收进废纸篓的作品，媒体库里不再显示
+        if hasattr(self.media, "hidden"):
+            self.media.hidden = self.hidden
         self._char_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self.start_engine = start_engine
         self._bg: set[asyncio.Task[Any]] = set()
@@ -630,6 +662,89 @@ def create_app(studio: Studio | None = None) -> FastAPI:
         except FrameError as e:
             raise HTTPException(422, str(e)) from None
         return {"path": str(out), "url": f"/api/frames/{out.name}", "at": at}
+
+    # ---------- 从访达拖进来的文件 ----------
+    UPLOAD_EXT = {".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image",
+                  ".mp4": "video", ".mov": "video", ".m4v": "video", ".webm": "video"}
+    UPLOAD_MAX = 500 * 1024 * 1024
+
+    @app.post("/api/uploads")
+    async def upload(request: Request, name: str, frame: str | None = None) -> dict[str, Any]:
+        """浏览器直接发文件内容（不走表单）。存到工作台自己的目录；视频可顺手抓一帧（last 或秒数）当首帧。"""
+        ext = Path(name).suffix.lower()
+        if ext not in UPLOAD_EXT:
+            raise HTTPException(415, "只收图片（png/jpg/webp）和视频（mp4/mov/m4v/webm）")
+        up_dir = studio_home() / "uploads"
+        up_dir.mkdir(parents=True, exist_ok=True)
+        fname = uuid.uuid4().hex[:16] + ext
+        dst = up_dir / fname
+        size = 0
+        with dst.open("wb") as f:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > UPLOAD_MAX:
+                    f.close()
+                    dst.unlink(missing_ok=True)
+                    raise HTTPException(413, "文件超过 500 MB")
+                f.write(chunk)
+        if size == 0:
+            dst.unlink(missing_ok=True)
+            raise HTTPException(400, "文件是空的")
+        out: dict[str, Any] = {"path": str(dst), "url": f"/api/uploads/{fname}", "kind": UPLOAD_EXT[ext], "name": name}
+        if UPLOAD_EXT[ext] == "video" and frame:
+            try:
+                fr = await s.frames.grab(dst, "up_" + fname.split(".")[0], frame)
+            except FrameError as e:
+                raise HTTPException(422, str(e)) from None
+            out["frame"] = {"path": str(fr), "url": f"/api/frames/{fr.name}"}
+        return out
+
+    @app.get("/api/uploads/{fname}")
+    async def upload_file(fname: str) -> FileResponse:
+        up_dir = (studio_home() / "uploads").resolve()
+        p = (up_dir / fname).resolve()
+        if p.parent != up_dir or not p.is_file():
+            raise HTTPException(404, "没有这个文件")
+        return FileResponse(p)
+
+    # ---------- 收进 Flow 废纸篓 / 恢复（上游注明不扣点、可恢复） ----------
+    @app.post("/api/media/{asset_id}/trash")
+    async def trash(asset_id: str) -> dict[str, Any]:
+        item = next((m for m in s.media.list() if m["id"] == asset_id), None)
+        if item is None or asset_id.startswith("d_"):
+            raise HTTPException(404, "没有这个作品，或它不是 Flow 上的原片")
+        args = {"media_id": item["media_id"], "confirm": True}
+        if item.get("project_id"):
+            args["project_id"] = item["project_id"]
+        try:
+            res = await s.engine.call("gflow_media_trash", args, timeout=180)
+        except EngineError as e:
+            raise HTTPException(502, str(e)[:200]) from None
+        data = res.data if isinstance(res.data, dict) else {}
+        if not res.ok or data.get("status") != "trashed":
+            err = data.get("error") if isinstance(data.get("error"), dict) else {}
+            raise HTTPException(502, str(err.get("detail") or res.text or "Flow 没有确认收进废纸篓")[:200])
+        s.hidden.add(asset_id)
+        return {"ok": True, "asset_id": asset_id}
+
+    @app.post("/api/media/{asset_id}/restore")
+    async def restore(asset_id: str) -> dict[str, Any]:
+        item = next((m for m in s.media.list(include_hidden=True) if m["id"] == asset_id), None)
+        if item is None:
+            raise HTTPException(404, "没有这个作品")
+        args = {"media_id": item["media_id"]}
+        if item.get("project_id"):
+            args["project_id"] = item["project_id"]
+        try:
+            res = await s.engine.call("gflow_media_restore", args, timeout=180)
+        except EngineError as e:
+            raise HTTPException(502, str(e)[:200]) from None
+        data = res.data if isinstance(res.data, dict) else {}
+        if not res.ok or data.get("status") != "restored":
+            err = data.get("error") if isinstance(data.get("error"), dict) else {}
+            raise HTTPException(502, str(err.get("detail") or res.text or "Flow 没有确认恢复")[:200])
+        s.hidden.discard(asset_id)
+        return {"ok": True, "asset_id": asset_id}
 
     @app.get("/api/projects")
     async def projects() -> list[dict[str, Any]]:

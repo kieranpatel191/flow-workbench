@@ -76,6 +76,7 @@ kbd{font:500 10.5px/1 var(--font);padding:2px 5px;border-radius:5px;background:v
 .conn{display:flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:13px;background:var(--fill);font-size:12px;color:var(--ink2);border:0;cursor:pointer;white-space:nowrap}
 .conn .d{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft)}
 .conn b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
+.conn.off .d{background:var(--bad);box-shadow:0 0 0 3px var(--bad-soft,rgba(255,59,48,.18))}
 .search{display:flex;align-items:center;gap:6px;height:28px;padding:0 7px 0 9px;border-radius:8px;background:var(--fill);color:var(--ink3);width:190px;border:0;cursor:text;margin:0 4px}
 .search svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:1.8}
 .search span{flex:1;text-align:left;font-size:12.5px}
@@ -1002,7 +1003,7 @@ function tileEl(it,born){const b=document.createElement("button");b.className="t
 let dragIt=null;
 function renderWall(){const W=$("#wall");W.innerHTML="";const seen=new Set();items.slice().reverse().forEach(it=>{if(it.grp){if(seen.has(it.grp))return;seen.add(it.grp)}W.append(tileEl(it))});applyFilter()}
 function applyFilter(){let n=0;$$("#wall .tile").forEach(t=>{const it=t._it;if(!it){return}const ok=(filt.kind==="all"||(filt.kind==="vid"?it.d:!it.d))&&filt.src[it.src]&&(filt.proj==="all"||it.proj===filt.proj);t.hidden=!ok;if(ok)n++});
- $("#libCnt").textContent=n+" 个";$("#nAll").textContent=items.length;$("#nP1").textContent=items.filter(i=>i.proj==="p1").length;
+ $("#libCnt").textContent=n+" 个";$("#nAll").textContent=items.length;if($("#nP1"))$("#nP1").textContent=items.filter(i=>i.proj==="p1").length;
  const pn={all:"全部作品",p1:"多自由啊",p2:"红狐与极光"}[filt.proj];if($("#story").hidden)$("#ttlB").textContent=pn;$("#ttlS").textContent=(filt.proj==="all"?items.length:items.filter(i=>i.proj===filt.proj).length)+" 个作品"}
 segInit($("#kindSeg"),v=>{filt.kind=v;applyFilter()});
 $$("#srcChips .chip").forEach(c=>c.onclick=()=>{const on=c.getAttribute("aria-pressed")!=="true";c.setAttribute("aria-pressed",on);filt.src[c.dataset.s]=on;applyFilter()});
@@ -1208,7 +1209,7 @@ function tcHTML(t){return `<button class="tc-h" aria-expanded="${openId===t.id}"
  </div>${t.cmd?`<div class="tc-foot"><span class="minicode" style="flex:1;min-width:0">${esc(t.cmd)}</span></div>`:""}</div></div>`}
 function renderFeed(newId){const F=$("#feed");$("#feedEmpty")?.remove();
  tasks.forEach(t=>{let el=F.querySelector(`[data-id="${t.id}"]`);if(!el){el=document.createElement("div");el.className="tc"+(t.id===newId?" enter":"");el.dataset.id=t.id;el.innerHTML=tcHTML(t);F.prepend(el);
-   el.querySelector(".tc-h").onclick=()=>{openId=openId===t.id?null:t.id;$$(".tc").forEach(x=>{x.classList.toggle("open",+x.dataset.id===openId);x.querySelector(".tc-h").setAttribute("aria-expanded",+x.dataset.id===openId)});setTimeout(()=>paint(t),20)};
+   el.querySelector(".tc-h").onclick=()=>{openId=openId===t.id?null:t.id;$$(".tc").forEach(x=>{x.classList.toggle("open",x.dataset.id===String(openId));x.querySelector(".tc-h").setAttribute("aria-expanded",x.dataset.id===String(openId))});setTimeout(()=>paint(t),20)};
    const ub=el.querySelector(".undo-pill button");if(ub)ub.onclick=e=>{e.stopPropagation();undo(t)}}
   el.classList.toggle("open",openId===t.id);paint(t)});feedSummary()}
 function paint(t){if(t.onTick)t.onTick();const el=$(`#feed [data-id="${t.id}"]`);if(!el)return;
@@ -1562,7 +1563,7 @@ document.addEventListener("keydown",e=>{const tag=document.activeElement.tagName
  if(mod&&e.key===","){e.preventDefault();return prefsOpen()}
  if(mod&&k==="k"){e.preventDefault();return palOpen()}
  if(mod&&e.key==="Enter"){e.preventDefault();return submit()}
- if(mod&&k==="z"&&!inF&&pendingT){e.preventDefault();return undo()}
+ if(mod&&k==="z"&&!inF&&(pendingT||window.hasTrashUndo?.())){e.preventDefault();return undo()}
  if(mod&&e.shiftKey&&k==="p"){e.preventDefault();return $("#quote").click()}
  if(mod&&k==="l"){e.preventDefault();return toggleLog()}
  if(mod&&e.altKey&&k==="0"){e.preventDefault();return showR(!rOn())}
@@ -1608,7 +1609,7 @@ $("#wall").addEventListener("contextmenu",e=>{const b=e.target.closest(".tile");
   else if(v==="cmp")openCompare(it.grp);
   else if(v==="last")setWell("a",it,"末帧",b);else if(v==="first")setWell("a",it,null,b);
   else if(v==="story"){shots.push({p:it.p,d:it.d,seed:it.seed});setView("story");toast("已加入分镜")}
-  else if(v==="trash"){items=items.filter(i=>i!==it);renderWall();log("app",`gflow media trash（${it.t}）`);toast("已收进废纸篓，可以恢复")}})});
+  else if(v==="trash"){if(window.liveTrash)return liveTrash([it]);items=items.filter(i=>i!==it);renderWall();log("app",`gflow media trash（${it.t}）`);toast("已收进废纸篓，可以恢复")}})});
 
 /* ---------- 完成时缩略图飞进媒体库、触控板震感 ---------- */
 let hapticOn=true,soundOn=true;

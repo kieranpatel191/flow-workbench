@@ -400,6 +400,13 @@ class GflowDbReader:
             may_have_spent: bool | None = None
             if checkpoint is not None and isinstance(checkpoint.get("may_have_spent"), bool):
                 may_have_spent = checkpoint["may_have_spent"]
+            queue_error = _extract_queue_error(row["error_json"])
+            # gflow 在错误里给出的「扣没扣点」比检查点更准（检查点只知道走到了哪一步）
+            charged = queue_error.get("charged") if queue_error else None
+            if charged == "no":
+                may_have_spent = False
+            elif charged == "yes":
+                may_have_spent = True
 
             media_list: list[str] = []
             if checkpoint is not None:
@@ -422,7 +429,7 @@ class GflowDbReader:
                     prompt_preview=prompt_preview,
                     may_have_spent=may_have_spent,
                     media_ids=tuple(dict.fromkeys(media_list)),
-                    error=_extract_queue_error(row["error_json"]),
+                    error=queue_error,
                 )
             )
         return results

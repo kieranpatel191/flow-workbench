@@ -48,10 +48,10 @@
     if (t.end && t.end !== "done" && t.end !== "undo") dots[t.failAt ?? 0].className = t.end === "cancelled" ? "w" : "f";
     const S = el.querySelector(".tc-h .s"); S.className = "s";
     if (t.pending) S.textContent = `${t.pendLeft} 秒后进入队列`;
-    else if (t.end === "done") { S.textContent = `完成 · 用时 ${t.sec} 秒`; S.classList.add("okc"); }
+    else if (t.end === "done") { S.textContent = t.sec ? `完成 · 用时 ${fmtSec(t.sec)}` : "完成"; S.classList.add("okc"); }
     else if (t.end === "undo") { S.textContent = "已撤回 · 未扣点"; S.classList.add("okc"); }
     else if (t.end === "rejected") { S.textContent = "没有提交 · 未扣点"; S.classList.add("badc"); }
-    else if (t.end) { S.textContent = `${ZH[t.end] || t.end}${t.spent === false ? " · 未扣点" : t.spent ? " · 可能已扣点" : ""}`; S.classList.add(t.end === "cancelled" ? "warnc" : "badc"); }
+    else if (t.end) { S.textContent = `${ZH[t.end] || t.end}${t.why ? " · " + t.why : ""}${t.spent === false ? " · 未扣点" : t.spent ? " · 可能已扣点" : ""}`; S.classList.add(t.end === "cancelled" ? "warnc" : "badc"); }
     else if (t.approval) { S.textContent = "等你批准"; S.classList.add("warnc"); }
     else if (t.waiting) { S.textContent = `节奏控制 · 还要等 ${t.waiting} 秒`; S.classList.add("warnc"); }
     else {
@@ -110,8 +110,14 @@
     if (["done", "failed", "unknown", "cancelled"].includes(stage)) {
       t.end = stage; t.failAt = stage === "done" ? undefined : t.reached;
       if (extra?.may_have_spent !== undefined) t.spent = extra.may_have_spent;
-      if (stage !== "done") t.notes.push({ at: t.reached, c: stage === "cancelled" ? "info" : "bad", k: stage === "cancelled" ? "cancelled" : "failed",
-        text: stage === "cancelled" ? "提交前取消，没有扣点。" : `${ZH[stage]}。${extra?.error?.detail || extra?.error?.type || ""}${extra?.may_have_spent === false ? " 没有扣点。" : extra?.may_have_spent ? " 可能已扣点，不会自动重新提交。" : ""}` });
+      if (stage !== "done" && prev !== stage) {
+        const ex = stage === "cancelled" ? null : explain(extra?.error, t, stage, extra?.may_have_spent);
+        if (ex) t.why = ex.short;
+        const raw = extra?.error?.detail || extra?.error?.type || "";
+        t.notes.push({ at: t.reached, c: stage === "cancelled" ? "info" : "bad", k: stage === "cancelled" ? "cancelled" : "failed",
+          text: stage === "cancelled" ? "提交前取消，没有扣点。" : `${ex.text}${extra?.may_have_spent === false ? " 没有扣点。" : extra?.may_have_spent ? " 可能已扣点，不会自动重新提交。" : ""}${raw ? `（原文：${String(raw).slice(0, 120)}）` : ""}` });
+        if (ex) addFixBar(t, ex.acts);
+      }
       if (stage === "done" && prev && prev !== "done") { onDone(t); }   // 只在亲眼看到完成时才飞入、震动
     }
     if (prev !== stage) log(t.src, `#${shortId(t)} ${ZH[prev] || "新任务"} → ${ZH[stage] || stage}`, stage === "done" ? "ok" : ["failed", "unknown"].includes(stage) ? "bad" : "");
@@ -220,7 +226,7 @@
       const job = await post("/api/generate", { ...req, credits_est: c });
       if (req.args?.prompt) pushHistory(req.args.prompt);
       const t = liveTask({ id: "j" + job.id, src: "app", label, creditsShow: c == null ? "待核价" : c ? c + " 点" : "0 点", pending: true, pendLeft: 3, jobId: job.id,
-        kindGroup: req.kind === "image" ? "image" : req.kind === "upscale" ? "upscale" : "video", res: req.args?.resolution || "", cmd });
+        kindGroup: req.kind === "image" ? "image" : req.kind === "upscale" ? "upscale" : "video", res: req.args?.resolution || "", cmd, req, costEst: c });
       byJob.set(job.id, t); openId = t.id; showR(true); setRP("act"); renderFeed(); pendingT = t;
       const ring = $(`#feed [data-id="${t.id}"] .undo-pill circle`); requestAnimationFrame(() => { if (ring) ring.style.strokeDashoffset = "44"; });
       t.timer = setInterval(() => { t.pendLeft = Math.max(0, t.pendLeft - 1); const ul = $(`#feed [data-id="${t.id}"] .ul`); if (ul) ul.textContent = t.pendLeft + " 秒后进入队列"; paint(t); if (!t.pendLeft) clearInterval(t.timer); }, 1000);
@@ -230,7 +236,8 @@
   };
   $("#go").onclick = () => submit();
   undo = async function (t) {
-    t = t || pendingT; if (!t || !t.pending) return toast("没有可撤回的任务");
+    t = t || pendingT;
+    if (!t || !t.pending) { if (lastTrashed?.length) { const l = lastTrashed; lastTrashed = null; return restoreItems(l); } return toast("没有可撤回的任务"); }
     try { await post(`/api/jobs/${t.jobId}/undo`); } catch (e) { return toast("已经过了撤回时间"); }
     clearInterval(t.timer); t.pending = false; t.end = "undo"; t.failAt = 0; t.notes.push({ at: 0, c: "info", k: "cancelled", text: "你撤回了，任务没有进入 Flow，没有扣点。" });
     $(`#feed [data-id="${t.id}"] .undo-pill`)?.remove(); pendingT = null; paint(t); feedSummary(); toast("已撤回，没有扣点");
@@ -266,12 +273,13 @@
     on("job.undone", ev => { const t = byJob.get(ev.task_id); if (t && !t.end) { t.end = "undo"; t.failAt = 0; paint(t); } });
     on("pace.wait", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; t.waiting = ev.data.wait_s; t.waitNote = ev.data.reason; paint(t); renderMini(); });
     on("spend.approval", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; askLive(t, ev.data.reasons, ev.data.credits); });
-    on("job.rejected", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; t.end = "rejected"; t.failAt = 0; t.approval = false; t.notes.push({ at: 0, c: "bad", k: "rejected", text: (ev.data.reasons || []).join("；") + "。没有扣点。" }); paint(t); feedSummary(); log("app", `#${ev.task_id.slice(0, 6)} 没有提交：${(ev.data.reasons || []).join("；")}`, "bad"); });
-    on("job.error", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; t.end = "failed"; t.failAt = 0; t.notes.push({ at: 0, c: "bad", k: "failed", text: "交给 gflow 时出错：" + String(ev.data.error).slice(0, 160) }); paint(t); log("app", "交给 gflow 时出错", "bad"); });
+    on("job.rejected", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; t.end = "rejected"; t.failAt = 0; t.approval = false; t.notes.push({ at: 0, c: "bad", k: "rejected", text: (ev.data.reasons || []).join("；") + "。没有扣点。" });
+      const rs = (ev.data.reasons || []).join(""); if (!/拒绝/.test(rs)) addFixBar(t, [{ l: "打开积分设置", f: () => prefsOpen("credit") }, ...(t.req ? [{ l: "调好后再来一次", f: () => retryCard(t) }] : [])]); paint(t); feedSummary(); log("app", `#${ev.task_id.slice(0, 6)} 没有提交：${(ev.data.reasons || []).join("；")}`, "bad"); });
+    on("job.error", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; t.end = "failed"; t.failAt = 0; t.why = "没交给 gflow"; t.notes.push({ at: 0, c: "bad", k: "failed", text: "工作台没能把任务交给 gflow（引擎没启动或刚重启），没有扣点：" + String(ev.data.error).slice(0, 160) }); addFixBar(t, t.req ? [{ l: "再来一次", f: () => retryCard(t) }] : []); paint(t); log("app", "交给 gflow 时出错", "bad"); });
     on("job.retry", ev => {
       const old = byJob.get(ev.data.retry_of); if (!old) return;
       const t = liveTask({ id: "j" + ev.task_id, src: "app", label: old.label.replace(/（重试）$/, "") + "（重试）", creditsShow: old.creditsShow,
-        jobId: ev.task_id, kindGroup: old.kindGroup, cmd: old.cmd });
+        jobId: ev.task_id, kindGroup: old.kindGroup, cmd: old.cmd, req: old.req, costEst: old.costEst, res: old.res });
       byJob.set(ev.task_id, t); old.retriedBy = t; old.notes.push({ at: old.reached || 0, c: "info", k: "cancelled", text: ev.data.reason });
       paint(old); log("app", `#${ev.data.retry_of.slice(0, 6)} ${ev.data.reason}`, "warn");
     });
@@ -314,7 +322,11 @@
     plan = b.plan; agentGate = b.agent_spend_allowed;
   }
   async function refreshState() {
-    try { S = await call("/api/state"); syncLocalFromServer(); govRender(); budRender(); $(".offline")?.remove(); }
+    try {
+      S = await call("/api/state"); syncLocalFromServer(); govRender(); budRender(); $(".offline")?.remove();
+      const on = !!S.engine?.running, lbl = $("#conn .lbl"); if (lbl) lbl.textContent = on ? "gflow 已连接 ·" : "gflow 未运行 ·";
+      $("#conn")?.classList.toggle("off", !on);
+    }
     catch (e) { /* 断线提示由事件流负责 */ }
   }
   async function loadCredits(refresh) {
@@ -389,7 +401,9 @@
       items = list.filter(m => m.exists).reverse().map(m => ({
         mediaId: m.id, flowId: m.variant ? null : m.media_id, variant: m.variant || null, parentId: m.parent_id || null, seed: hashSeed(m.id), t: m.prompt_preview ? m.prompt_preview.slice(0, 16) : (m.kind === "video" ? "视频" : "图片"),
         d: m.kind === "video" ? Math.max(1, Math.round(m.duration_s || 4)) : 0, src: (m.command || "").startsWith("worker") ? "mcp" : "term", proj: m.project_id || "none",
-        p: m.prompt_preview || "", model: m.model || "—", res: m.kind === "video" ? "" : "图片", c: null, created: m.created_at, path: m.path, thumb: `/api/media/${m.id}/thumb?w=480`, born: born && !known.has(m.id) }));
+        p: m.prompt_preview || "", model: m.model || "—", res: m.kind === "video" ? "" : "图片", c: null, created: m.created_at, path: m.path, thumb: `/api/media/${m.id}/thumb?w=480`, born: born && !known.has(m.id), op: m.variant ? null : m.operation_id }));
+      const byOp = {}; items.forEach(i => { if (i.op) (byOp[i.op] = byOp[i.op] || []).push(i); });
+      Object.values(byOp).forEach(g => { if (g.length > 1) g.forEach((i, n) => { i.grp = "op:" + i.op; i.v = n + 1; }); });
       renderWall();
       $("#nAll").textContent = items.length;
     } catch (e) { if (e.status !== 404) toast("媒体库读不出来：" + e.message); }
@@ -424,6 +438,9 @@
   // 默认直接生成 720p（原生画质；不做超分）。出片后超分这一行收起，也不计入预估
   st.up = "none";
   st.res = "720p";
+  $("#bal").textContent = "读取中"; $("#balTop").textContent = "—";   // 设计稿的占位余额不显示，等 Flow 的真实数
+  st.n = 1;                                   // 默认出一条；要对比版本时再加
+  $("#prompt").value = "";                    // 设计稿里的示例提示词不带进正式界面（↑ 可以翻出自己写过的）
   const _renderQ = renderQ;
   renderQ = function () { _renderQ(); $("#upSeg")?.closest(".rowf")?.remove(); renderSumQ(); };
   const _renderSumQ = renderSumQ;
@@ -692,6 +709,205 @@
   // 提示词里的 @：用真实角色名单（设计稿里是示例名单）
   CHARS.length = 0;
   const refreshChars = async () => { await loadCharacters(false); CHARS.length = 0; characters.forEach(c => CHARS.push([c.name, c.voice || "角色", "#8e9efc"])); };
+
+  // ======================= 贴心小功能（第二批） =======================
+  // 带按钮的提示条：撤销、重试这类「后悔药」
+  function toastAct(text, label, fn, ms = 8000) {
+    const d = document.createElement("div"); d.className = "toast";
+    d.style.cssText = "pointer-events:auto;animation:none;display:flex;gap:12px;align-items:center";
+    d.innerHTML = `<span></span><button style="border:0;background:none;color:#7cc4ff;font:inherit;font-weight:700;cursor:pointer;padding:0"></button>`;
+    d.querySelector("span").textContent = text; d.querySelector("button").textContent = label;
+    d.querySelector("button").onclick = () => { d.remove(); fn(); };
+    $("#toasts").append(d); setTimeout(() => d.remove(), ms);
+  }
+
+  // ⑤ 失败说人话：把 gflow 的错误类型翻成一句话，并给出能一键做的对策
+  async function retryCard(t, patch) {
+    if (!t.req) return toast("这条不是工作台发起的：回到原来的终端或 Agent 里重跑");
+    const req = JSON.parse(JSON.stringify(t.req)); let c = t.costEst;
+    if (patch) c = patch(req) ?? c;
+    setView("create");
+    await startJob(req, t.label.replace(/（重试）$/, "") + "（重试）", c, t.cmd);
+  }
+  function refill(t) {
+    setView("create");
+    const p = $("#prompt"); if (t.req?.args?.prompt) p.value = t.req.args.prompt;
+    p.focus(); renderMirror(); toast("提示词已放回输入框，改好再生成");
+  }
+  function explain(err, t, stage, spent) {
+    const type = String(err?.type || "").toLowerCase().split("/").pop(), detail = String(err?.detail || "");
+    const s = type + " " + detail.toLowerCase();
+    const has = (...ks) => ks.some(k => s.includes(k));
+    const noCharge = err?.charged === "no" || spent === false;
+    const again = t.req ? [{ l: noCharge ? "再来一次" : "再来一次（会重新扣点）", f: () => retryCard(t) }] : [];
+    const R = (short, text, acts) => ({ short, text, acts: acts || [], known: true });
+    if (stage === "unknown" || has("indeterminate")) return R("结果不明", "Flow 可能已经开始生成，但没拿到确认。为避免重复扣点，不会自动重提；过一会儿刷新作品看看。",
+      [{ l: "刷新作品", f: () => loadMedia(true) }]);
+    if (has("credit-cap", "creditcap", "exceeding the maximum")) {
+      const q = +(detail.match(/quoted\s+(\d+)\s+credits?/i) || [])[1];
+      return R("超过单次上限", q ? `Flow 报价 ${q} 点，超过了你设的单次上限，所以没有提交。` : "这次的报价超过了你设的单次上限，所以没有提交。",
+        q && t.req ? [{ l: `上限调到 ${q} 点再试`, f: () => { st.cap = Math.max(st.cap, q); renderQ(); retryCard(t, r => { r.args.max_credits = q; return q; }); } }]
+          : [{ l: "去调单次上限", f: () => { setView("create"); openFold("#fQ"); } }]);
+    }
+    if (has("insufficient-credits", "insufficient credits")) return R("积分不够", "账户里的积分不够这一次。", [{ l: "刷新余额", f: async () => { await loadCredits(true); toast("余额 " + nf(balance) + " 点"); } }]);
+    if (has("waf", "rate-limit", "rate limit", "recaptcha", "429")) return R("Flow 嫌太快", "Flow 暂时拒绝了提交，通常是提交太频繁。工作台已自动冷却，冷却结束后再来就行。",
+      [{ l: "切到稳妥节奏", f: async () => { GOV.mode = "safe"; await pushSettings(); toast("节奏已切到「稳妥」"); } }, ...again]);
+    if (has("upload-terms", "dialog opened")) return R("要点一次同意", "Flow 弹出了上传条款确认（每个账号只出现一次），需要你本人在 Flow 页面上点同意。点过之后再来一次就行。",
+      [{ l: "打开 Flow", f: () => window.open("https://labs.google/fx/tools/flow", "_blank") }, ...again]);
+    if (has("media-upload", "upload")) return R("上传没响应", "图片上传到 Flow 时没有回应。这是 Flow 偶发的问题，再来一次通常就好。", again);
+    if (has("content-policy", "policy", "safety")) return R("内容政策", "Flow 认为提示词或画面不符合内容政策，没有出片。换个说法再试。", t.req ? [{ l: "改提示词", f: () => refill(t) }] : []);
+    if (has("auth", "no-profile", "no-default-profile", "account-chooser", "aisandbox", "profile-access", "login"))
+      return R("登录失效", "gflow 保存的 Google 登录失效了。在终端里运行 gflow auth login 重新登录一次。",
+        [{ l: "复制登录命令", f: () => { navigator.clipboard?.writeText("gflow auth login"); toast("已复制：gflow auth login"); } }]);
+    if (has("model-mode", "model-selection", "bad-parameter", "ui-mode-unavailable", "incompatib"))
+      return R("组合不支持", "这个模型不支持当前的模式、分辨率或时长组合。换个模型或改短一点再试。", t.req ? [{ l: "改提示词与设置", f: () => refill(t) }] : []);
+    if (has("reference-not-found", "media-attribution", "frame-extraction", "not found"))
+      return R("素材找不到", "引用的图片、角色或视频在 Flow 上找不到了。重新选一张再试。", t.req ? [{ l: "改提示词与设置", f: () => refill(t) }] : []);
+    if (has("extend-unavailable")) return R("不能延长", "这条视频在 Flow 上不支持延长（比如不是 Flow 生成的，或已经太长）。", []);
+    if (has("browser", "relaunch", "selector-drift", "flow-app", "agent-ui", "profile-locked", "session-closed"))
+      return R("浏览器出错", "控制 Flow 页面的浏览器出了问题（窗口被关掉、页面改版或账号被占用）。再来一次通常可以；反复出现就看看 gflow 有没有新版本。", again);
+    if (has("timeout", "network", "rpc-response", "api-error", "transport"))
+      return R("网络没回应", "和 Flow 之间的网络没有回应。", again);
+    if (has("cancel")) return R("已取消", "任务被取消了。", again);
+    return { short: "", text: stage === "failed" ? "没有生成出来。" : `${ZH[stage] || stage}。`, acts: noCharge ? again : [], known: false };
+  }
+  function addFixBar(t, acts) {
+    t.fixActs = acts;
+    const el = $(`#feed [data-id="${t.id}"] .tc-b > div`); if (!el) return;
+    el.querySelector(".fix-bar")?.remove();
+    if (!acts?.length) return;
+    const bar = document.createElement("div"); bar.className = "tc-foot fix-bar";
+    acts.forEach((a, i) => {
+      const b = document.createElement("button"); b.className = "btn" + (i === 0 ? " pri" : ""); b.textContent = a.l;
+      b.onclick = async e => { e.stopPropagation(); b.disabled = true; try { await a.f(); } finally { b.disabled = false; } };
+      bar.append(b);
+    });
+    el.append(bar);
+  }
+
+  // ④ 从访达拖文件进来：图片直接当首帧；视频在本地抓末帧当首帧。拖到「尾帧」格子上就当尾帧
+  const css = document.createElement("style");
+  css.textContent = `body.filedrag .well:not([hidden]){border-color:var(--accent);background:var(--accent-soft)}
+  .filedrop-hint{position:fixed;left:50%;top:calc(12px + env(safe-area-inset-top,0px));transform:translate(-50%,-6px);z-index:70;background:var(--accent);color:#fff;padding:6px 14px;border-radius:999px;font-size:12.5px;font-weight:600;pointer-events:none;opacity:0;transition:opacity .2s,transform .3s var(--spring)}
+  body.filedrag .filedrop-hint{opacity:1;transform:translate(-50%,0)}`;
+  document.head.append(css);
+  const hint = document.createElement("div"); hint.className = "filedrop-hint"; hint.textContent = "松手放进首帧 · 拖到「尾帧」格子上就是尾帧"; document.body.append(hint);
+  const hasFiles = e => [...(e.dataTransfer?.types || [])].includes("Files");
+  let dragDepth = 0;
+  const endDrag = () => { dragDepth = 0; document.body.classList.remove("filedrag"); $$(".well.drop").forEach(w => w.classList.remove("drop")); };
+  window.addEventListener("dragenter", e => { if (!hasFiles(e)) return; dragDepth++; document.body.classList.add("filedrag"); });
+  window.addEventListener("dragleave", e => { if (!hasFiles(e)) return; if (--dragDepth <= 0) endDrag(); });
+  window.addEventListener("dragover", e => { if (hasFiles(e)) e.preventDefault(); });
+  window.addEventListener("drop", e => {
+    if (!hasFiles(e)) return;
+    e.preventDefault(); e.stopPropagation(); endDrag();
+    const k = e.target.closest?.("#wB") && !$("#wB").hidden ? "b" : "a";
+    dropFiles(e.dataTransfer.files, k);
+  }, true);
+  async function dropFiles(files, k) {
+    const ok = [...files].filter(f => /\.(png|jpe?g|webp|mp4|mov|m4v|webm)$/i.test(f.name));
+    if (!ok.length) return toast("只收图片（png / jpg / webp）和视频（mp4 / mov / m4v / webm）");
+    const f = ok[0], isVid = /\.(mp4|mov|m4v|webm)$/i.test(f.name);
+    setView("create");
+    const well = k === "a" ? $("#wA") : $("#wB"); well.classList.add("drop");
+    log("app", `从访达拖入 ${f.name}${isVid ? "：在本地抓末帧" : ""}（不花积分）`);
+    try {
+      const r = await fetch(`/api/uploads?name=${encodeURIComponent(f.name)}${isVid ? "&frame=last" : ""}`, { method: "POST", body: f });
+      const up = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(up.detail || r.statusText);
+      const fr = isVid ? up.frame : { path: up.path, url: up.url };
+      if (st.mode !== "i2v" && st.mode !== "r2v") setMode("i2v");
+      const it = { t: f.name.replace(/\.[^.]+$/, ""), seed: hashSeed(f.name), path: fr.path, local: true };
+      _setWell(k, it, isVid ? "末帧" : null);
+      well._it = it; if (k === "b") st.wB = it;
+      const art = well.querySelector(".art"); if (art) art.outerHTML = `<img class="art" src="${fr.url}" alt="" style="width:100%;height:100%;object-fit:cover">`;
+      renderMirror();
+      toast(`${isVid ? "已抓末帧，" : ""}放进${k === "a" ? (st.mode === "r2v" ? "参考图" : "首帧") : "尾帧"}了${ok.length > 1 ? `（一次只用一个文件，用的是 ${f.name}）` : ""}`);
+      const rr = well.getBoundingClientRect(); haptic(rr.left + rr.width / 2, rr.top + rr.height / 2, "文件放进来了");
+    } catch (e) { toast("没放进来：" + e.message); log("app", "拖入失败：" + e.message, "bad"); }
+    well.classList.remove("drop");
+  }
+
+  // ⑦ 同一次生成出的多个版本：叠成一张，并排对比（真视频、同步拖动），留下想要的，其余收进 Flow 废纸篓（可恢复）
+  let lastTrashed = null;   // ⌘Z 在没有可撤回的任务时，撤销最近一次收进废纸篓
+  async function trashItems(list, why) {
+    const done = [], failed = [];
+    for (const it of list) {
+      if (!it.mediaId || it.variant) { failed.push([it, "这是本机派生的文件，不在 Flow 上"]); continue; }
+      try { await post(`/api/media/${it.mediaId}/trash`); done.push(it); log("app", `gflow media trash ${it.flowId}（收进 Flow 废纸篓，不扣点，可恢复）`); }
+      catch (e) { failed.push([it, e.message]); }
+    }
+    if (failed.length) toast(`有 ${failed.length} 个没收进去：${failed[0][1]}`);
+    await loadMedia(false); if (sel && !items.includes(sel._it)) { sel = null; }
+    if (done.length) { lastTrashed = done; toastAct(`${why || "已收进 Flow 废纸篓"} ${done.length} 个`, "撤销 ⌘Z", () => { lastTrashed = null; restoreItems(done); }, 15000); }
+    return done;
+  }
+  async function restoreItems(list) {
+    let n = 0;
+    for (const it of list) { try { await post(`/api/media/${it.mediaId}/restore`); n++; log("app", `gflow media restore ${it.flowId}`, "ok"); } catch (e) { toast("恢复失败：" + e.message); } }
+    await loadMedia(false); if (n) toast(`已恢复 ${n} 个`);
+  }
+  window.liveTrash = list => trashItems(list);
+  window.hasTrashUndo = () => !!lastTrashed?.length;   // 右键菜单「收进废纸篓」用
+
+  const fmtT = x => `${Math.floor(x / 60)}:${(x % 60).toFixed(1).padStart(4, "0")}`;
+  const _openCompare = openCompare;
+  openCompare = function (g) {
+    _openCompare(g);
+    const vs = grpItems(g);
+    $("#cmpT").textContent = `${vs[0].p ? vs[0].p.slice(0, 18) : vs[0].t} · ${vs.length} 个版本`;
+    $(".cmp-h span").textContent = "在任意一个画面上横扫，所有版本同步走到同一时刻；点画面同时播放";
+    const cvs = $$("#cmpGrid .cv").map((cv, i) => {
+      const fresh = cv.cloneNode(true); cv.replaceWith(fresh);   // 去掉设计稿的假画面动效
+      fresh.dataset.s = String(i);
+      const it = vs[i], art = fresh.querySelector(".art");
+      art.outerHTML = it.d
+        ? `<video class="art" src="/api/media/${it.mediaId}/file" poster="${it.thumb || ""}" muted loop playsinline preload="auto" style="inset:0;width:100%;height:100%;object-fit:cover;transform:none"></video>`
+        : `<img class="art" src="/api/media/${it.mediaId}/file" alt="" style="inset:0;width:100%;height:100%;object-fit:cover;transform:none">`;
+      fresh.querySelector(".tc2").textContent = it.d ? "0:00.0" : "图片";
+      fresh.querySelector(".keep").onclick = e => { e.stopPropagation(); toggleKeep(fresh); };
+      return fresh;
+    });
+    const vids = () => $$("#cmpGrid video");
+    let raf = 0;
+    cvs.forEach(cv => {
+      cv.addEventListener("mousemove", e => {
+        const r = cv.getBoundingClientRect(), x = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+        cancelAnimationFrame(raf);
+        raf = requestAnimationFrame(() => {
+          vids().forEach(v => { if (!v.paused) v.pause(); if (v.duration) v.currentTime = x * v.duration; });
+          $$("#cmpGrid .cv").forEach(o => { o.querySelector(".head").style.left = x * 100 + "%"; const v = o.querySelector("video"); if (v) o.querySelector(".tc2").textContent = fmtT(x * (v.duration || 0)); });
+        });
+      });
+      cv.addEventListener("click", e => {
+        if (e.target.closest(".keep")) return;
+        const vv = vids(); if (!vv.length) return;
+        if (vv.some(v => !v.paused)) vv.forEach(v => v.pause());
+        else { const t0 = vv[0].currentTime; vv.forEach(v => { v.currentTime = t0; v.play().catch(() => {}); }); }
+      });
+    });
+    // 播放时进度线跟着走
+    vids().forEach(v => v.addEventListener("timeupdate", () => {
+      if (v.paused || !v.duration) return; const cv = v.closest(".cv");
+      cv.querySelector(".head").style.left = (v.currentTime / v.duration) * 100 + "%"; cv.querySelector(".tc2").textContent = fmtT(v.currentTime);
+    }));
+    $("#cmpGo").onclick = async () => {
+      const goneCv = $$("#cmpGrid .cv").filter(cv => !kept.has(+cv.dataset.s));
+      if (!goneCv.length || !kept.size) return;
+      vids().forEach(v => v.pause());
+      const btn = $("#cmpGo"); btn.disabled = true; btn.textContent = "正在收进 Flow 废纸篓…";
+      const list = goneCv.map(cv => vs[+cv.dataset.s]);
+      const tb = $("#trashbin").getBoundingClientRect();
+      goneCv.forEach(cv => { const r = cv.getBoundingClientRect(); cv.style.setProperty("--tx", (tb.left + tb.width / 2 - (r.left + r.width / 2)) + "px"); cv.style.setProperty("--ty", (tb.top + tb.height / 2 - (r.top + r.height / 2)) + "px"); cv.classList.add("trashing"); });
+      setTimeout(() => { $("#trashbin").classList.add("gulp"); setTimeout(() => $("#trashbin").classList.remove("gulp"), 400); }, 450);
+      const done = await trashItems(list, "留下了你选的版本，其余收进 Flow 废纸篓");
+      goneCv.forEach((cv, i) => { if (!done.includes(list[i])) cv.classList.remove("trashing"); });
+      if (done.length === list.length) cmpClose(); else { btn.disabled = false; updCmp(); }
+    };
+  };
+  const _cmpClose = cmpClose;
+  cmpClose = function () { $$("#cmpGrid video").forEach(v => v.pause()); _cmpClose(); };
+  $("#cmpX").onclick = () => cmpClose();
 
   // ---------- 开场 ----------
   loadProjects().then(refreshChars);

@@ -165,7 +165,13 @@ class MediaLibrary:
         }
         return tables, ("superseded_at" in lf_cols), ("storage_provider" in lf_cols)
 
-    def list(self, limit: int = 200, kind: str | None = None) -> list[dict[str, Any]]:
+    hidden: Any = ()   # 由 Studio 注入：收进废纸篓的作品 ID
+
+    def list(self, limit: int = 200, kind: str | None = None, include_hidden: bool = False) -> list[dict[str, Any]]:
+        items = self._list(limit, kind)
+        return items if include_hidden else [i for i in items if i["id"] not in self.hidden and i.get("parent_id") not in self.hidden]
+
+    def _list(self, limit: int = 200, kind: str | None = None) -> list[dict[str, Any]]:
         if limit <= 0:
             return []
         norm_kind = kind.strip().lower() if isinstance(kind, str) and kind.strip() else None

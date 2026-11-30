@@ -946,3 +946,20 @@ def test_quote_refusals_are_not_tasks(gflow_db_path: Path, gflow_store: DataStor
     )
     with GflowDbReader(gflow_db_path) as reader:
         assert "op:op-quote" not in {t.id for t in reader.snapshot()}
+
+
+def test_charged_no_overrides_checkpoint(gflow_db_path: Path, gflow_store: DataStore) -> None:
+    """检查点说走到了提交（可能扣点），但 gflow 的错误明确说没扣点：以错误里的 charged 为准。"""
+    qrepo = QueueRepository(gflow_store)
+    qrepo.enqueue_task("q-up", "default", "i2v", {"prompt": "fox"})
+    qrepo.update_checkpoint("q-up", claimant="worker:1", phase="submit_attempted", may_have_spent=True)
+    qrepo.update_task_status("q-up", status="failed", error={
+        "type": "https://gflow-cli.dev/errors/media-upload-rejected", "detail": "dialog opened", "charged": "no"})
+    qrepo.enqueue_task("q-yes", "default", "t2v", {"prompt": "x"})
+    qrepo.update_task_status("q-yes", status="failed", error={"type": "x", "detail": "y", "charged": "yes"})
+    with GflowDbReader(gflow_db_path) as reader:
+        tv = {t.id: t for t in reader.snapshot()}
+    up = next(t for k, t in tv.items() if k.endswith("q-up"))
+    yes = next(t for k, t in tv.items() if k.endswith("q-yes"))
+    assert up.may_have_spent is False and up.error and up.error["charged"] == "no"
+    assert yes.may_have_spent is True
