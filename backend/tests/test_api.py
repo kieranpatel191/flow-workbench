@@ -163,3 +163,15 @@ async def test_waf_rejection_starts_cooldown(studio):
     studio.policy.end_cooldown()
     studio.on_task_event(_ev("task.stage", "y", stage="failed", error={"type": "https://gflow-cli.dev/errors/bad-input"}))
     assert not studio.policy.check_pace("app").cooling
+
+
+async def test_dispatched_event_carries_task_id(studio):
+    """界面靠 job.dispatched 事件把请求和 gflow 任务对上号；事件必须真的发出且带 task_id。"""
+    q = studio.hub.subscribe()
+    job = studio.submit(GenerateIn(args={"prompt": "a"}, credits_est=1))
+    await _settle(studio, job.id, {"dispatched"})
+    seen = []
+    while not q.empty():
+        seen.append(q.get_nowait())
+    ev = next(e for e in seen if e.type == "job.dispatched")
+    assert ev.task_id == job.id and ev.data["task_id"] == job.task_id

@@ -79,6 +79,7 @@ _KNOWN_VIDEO_ARGS: frozenset[str] = frozenset(
         "initial_frame",
         "end_frame",
         "reference_images",
+        "source",       # 延长：被延长的视频（Flow 媒体 UUID 或本地文件）
     }
 )
 
@@ -137,6 +138,8 @@ def _build_video_cmd(args: dict[str, Any]) -> tuple[list[str] | None, str | None
 
     raw_mode = args.get("mode")
     mode = "t2v" if raw_mode is None or str(raw_mode).strip() == "" else str(raw_mode).strip().lower()
+    if mode == "extend":
+        return _build_extend_cmd(args)
     if mode not in _VALID_VIDEO_MODES:
         return None, f"不支持的视频模式：{mode}"
 
@@ -193,6 +196,36 @@ def _build_video_cmd(args: dict[str, Any]) -> tuple[list[str] | None, str | None
     if prompt_starts_with_dash:
         cmd.extend(["--", prompt])
 
+    return cmd, None
+
+
+def _build_extend_cmd(args: dict[str, Any]) -> tuple[list[str] | None, str | None]:
+    """`gflow video extend <SOURCE> <PROMPT> [--duration N] [--aspect] [--ref …] --max-credits 0 --json`。"""
+    source = args.get("source")
+    if not isinstance(source, str) or not source.strip():
+        return None, "延长要指定被延长的视频"
+    raw_prompt = args.get("prompt")
+    prompt = str(raw_prompt) if isinstance(raw_prompt, str) and raw_prompt.strip() else _DEFAULT_QUOTE_PROMPT
+    cmd: list[str] = [gflow_bin(), "video", "extend", "--", source.strip(), prompt] if prompt.startswith("-") or source.startswith("-") else [gflow_bin(), "video", "extend", source.strip(), prompt]
+    opts: list[str] = []
+    duration = args.get("duration")
+    if duration is not None and not isinstance(duration, bool) and str(duration).strip():
+        opts.extend(["--duration", str(duration).strip()])
+    aspect = args.get("aspect")
+    if isinstance(aspect, str) and aspect.strip():
+        opts.extend(["--aspect", aspect.strip()])
+    refs = args.get("reference_images")
+    if isinstance(refs, (list, tuple)):
+        for ref in refs:
+            if isinstance(ref, str) and ref.strip():
+                opts.extend(["--ref", ref.strip()])
+    # 强制零扣点
+    opts.extend(["--max-credits", "0", "--json"])
+    if "--" in cmd:   # 选项放在 -- 之前
+        i = cmd.index("--")
+        cmd = cmd[:i] + opts + cmd[i:]
+    else:
+        cmd = cmd + opts
     return cmd, None
 
 

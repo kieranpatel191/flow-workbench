@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from studio.engine import Engine, EngineError
+from studio.frames import FrameError, Frames
 from studio.media import MediaLibrary
 from studio.models import TERMINAL_STAGES, Event, TaskView
 from studio.policy import BudgetSettings, PaceSettings, PaceTier, Plan, Policy, Tier
@@ -103,8 +104,16 @@ class Job:
         return d
 
 
+TOOLS = {
+    "video": "gflow_generate_video",
+    "image": "gflow_generate_image",
+    "extend": "gflow_extend_video",    # 排队执行，进度由 watch 跟
+    "upscale": "gflow_upscale_video",  # 上游同步执行（没有 wait 参数），进度由这里自己报
+}
+
+
 class GenerateIn(BaseModel):
-    kind: Literal["video", "image"] = "video"
+    kind: Literal["video", "image", "extend", "upscale"] = "video"
     args: dict[str, Any] = Field(default_factory=dict, description="原样传给 gflow 的 MCP 工具参数")
     credits_est: int | None = Field(default=None, description="预估或已核价的点数；未知填 null")
 
@@ -239,6 +248,7 @@ class Studio:
         thumbs_dir = Path(os.environ.get("FLOW_STUDIO_HOME", Path.home() / "Library/Application Support/flow-studio")) / "thumbs"
         self.media = media or MediaLibrary(gflow_db_path(), thumbs_dir)
         self.quoter = quoter or Quoter()
+        self.frames = Frames(studio_home() / "frames")
         self.start_engine = start_engine
         self._bg: set[asyncio.Task[Any]] = set()
         self._settled_tasks: set[str] = set()
@@ -246,7 +256,8 @@ class Studio:
     def _app_task_ids(self) -> set[str]:
         return {j.task_id for j in self.jobs.values() if j.task_id}
 
-    def emit(self, type_: str, task_id: str | None = None, **data: Any) -> None:
+    def emit(self, type_: str, task_id: str | None = None, /, **data: Any) -> None:
+        # 前两个参数只能按位置传：事件数据里常有名为 task_id 的字段，不能和它撞名
         self.hub.publish(Event(type=type_, at=now_iso(), task_id=task_id, data=data))  # type: ignore[arg-type]
 
     def _spawn(self, coro: Any) -> None:
@@ -307,8 +318,8 @@ class Studio:
 
     # ----- 工作台发起的生成 -----
     def submit(self, body: GenerateIn) -> Job:
-        tool = "gflow_generate_video" if body.kind == "video" else "gflow_generate_image"
-        args = {**body.args, "wait": False}
+        tool = TOOLS[body.kind]
+        args = dict(body.args) if body.kind == "upscale" else {**body.args, "wait": False}
         job = Job(id=uuid.uuid4().hex[:12], tool=tool, args=args, credits_est=body.credits_est,
                   undo_until=time.time() + UNDO_WINDOW_S)
         self.jobs[job.id] = job
@@ -371,6 +382,9 @@ class Studio:
             return
         # 4) 交给 gflow
         job.state = "dispatching"
+        if job.tool == "gflow_upscale_video":
+            await self._run_sync_tool(job)
+            return
         try:
             res = await self.engine.call(job.tool, job.args)
         except EngineError as e:
@@ -385,6 +399,32 @@ class Studio:
             return
         job.task_id, job.state = task_id, "dispatched"
         self.emit("job.dispatched", job.id, task_id=task_id)
+
+    async def _run_sync_tool(self, job: Job) -> None:
+        """超分这类上游同步执行的工具：不进 gflow 队列，这里自己报阶段，并按同一套规则记账。"""
+        tid = "up:" + job.id
+        job.task_id, job.state = tid, "dispatched"
+        base = {"id": tid, "source": "app", "kind": "upscale", "raw_status": "sync",
+                "created_at": now_iso(), "profile": "default", "model": None, "prompt_preview": None,
+                "media_ids": [], "error": None}
+        self.emit("job.dispatched", job.id, task_id=tid)
+        self.hub.publish(Event(type="task.stage", at=now_iso(), task_id=tid,
+                               data={"from": "queued", "to": "generating",
+                                     "task": {**base, "stage": "generating", "updated_at": now_iso(), "may_have_spent": None}}))
+        try:
+            res = await self.engine.call(job.tool, job.args, timeout=900)
+            data = res.data if isinstance(res.data, dict) else {}
+            ok = res.ok and str(data.get("status", "ok")).lower() not in ("error", "fail", "failed")
+            err = None if ok else (data.get("error") if isinstance(data.get("error"), dict) else {"type": "gflow-error", "detail": res.text[:200]})
+        except EngineError as e:
+            ok, err, data = False, {"type": "engine-error", "detail": str(e)[:200]}, {}
+        charged = (err or {}).get("charged") if err else None
+        task = {**base, "stage": "done" if ok else "failed", "updated_at": now_iso(),
+                "may_have_spent": True if ok and job.credits_est else (False if charged == "no" else None), "error": err,
+                "result": {k: data.get(k) for k in ("path", "out_file", "file", "media_id") if k in data}}
+        ev = Event(type="task.stage", at=now_iso(), task_id=tid, data={"from": "generating", "to": task["stage"], "task": task})
+        self.hub.publish(ev)
+        self.on_task_event(ev)
 
     # ----- 快照 -----
     def state(self) -> dict[str, Any]:
@@ -543,5 +583,24 @@ def create_app(studio: Studio | None = None) -> FastAPI:
         if path is None:
             raise HTTPException(404, "无法生成缩略图")
         return FileResponse(path, media_type="image/jpeg")
+
+    @app.post("/api/media/{asset_id}/frame")
+    async def media_frame(asset_id: str, at: str = "last") -> dict[str, Any]:
+        """从作品里抓一帧（last 或秒数），存成本地 PNG，返回路径（给图生视频用）和预览地址。"""
+        src = s.media.file_path(asset_id)
+        if src is None:
+            raise HTTPException(404, "没有这个作品的本地文件")
+        try:
+            out = await s.frames.grab(src, asset_id, at)
+        except FrameError as e:
+            raise HTTPException(422, str(e)) from None
+        return {"path": str(out), "url": f"/api/frames/{out.name}", "at": at}
+
+    @app.get("/api/frames/{name}")
+    async def frame_file(name: str) -> FileResponse:
+        p = s.frames.path_for(name)
+        if p is None:
+            raise HTTPException(404, "没有这一帧")
+        return FileResponse(p, media_type="image/png")
 
     return app
