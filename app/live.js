@@ -262,6 +262,13 @@
     on("spend.approval", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; askLive(t, ev.data.reasons, ev.data.credits); });
     on("job.rejected", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; t.end = "rejected"; t.failAt = 0; t.approval = false; t.notes.push({ at: 0, c: "bad", k: "rejected", text: (ev.data.reasons || []).join("；") + "。没有扣点。" }); paint(t); feedSummary(); log("app", `#${ev.task_id.slice(0, 6)} 没有提交：${(ev.data.reasons || []).join("；")}`, "bad"); });
     on("job.error", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; t.end = "failed"; t.failAt = 0; t.notes.push({ at: 0, c: "bad", k: "failed", text: "交给 gflow 时出错：" + String(ev.data.error).slice(0, 160) }); paint(t); log("app", "交给 gflow 时出错", "bad"); });
+    on("job.retry", ev => {
+      const old = byJob.get(ev.data.retry_of); if (!old) return;
+      const t = liveTask({ id: "j" + ev.task_id, src: "app", label: old.label.replace(/（重试）$/, "") + "（重试）", creditsShow: old.creditsShow,
+        jobId: ev.task_id, kindGroup: old.kindGroup, cmd: old.cmd });
+      byJob.set(ev.task_id, t); old.retriedBy = t; old.notes.push({ at: old.reached || 0, c: "info", k: "cancelled", text: ev.data.reason });
+      paint(old); log("app", `#${ev.data.retry_of.slice(0, 6)} ${ev.data.reason}`, "warn");
+    });
     on("job.dispatched", ev => { const t = byJob.get(ev.task_id); if (!t) return;
       // 数据库里可能先看到这条任务（当时还没标成工作台发起，被当成 MCP 建了一张卡）：去掉那张重复的
       const dup = byTask.get(ev.data.task_id); if (dup && dup !== t) { const i = tasks.indexOf(dup); if (i >= 0) tasks.splice(i, 1); $(`#feed [data-id="${dup.id}"]`)?.remove(); } t.taskId = ev.data.task_id; t.waiting = 0; t.waitNote = null; byTask.set(ev.data.task_id, t); setStage(t, "queued"); log("app", `#${ev.task_id.slice(0, 6)} 已交给 gflow`); });
@@ -460,15 +467,24 @@
       if (s.outThumb && frs[1]) frs[1].outerHTML = `<img class="art" src="${s.outThumb}" alt="" style="width:100%;height:100%;object-fit:cover">`;
     });
     $("#sbRun").disabled = sbRunning || !shots.length;
+    if (!sbRunning) {
+      const doneN = shots.filter(s => s.done).length;
+      $("#sbRun").textContent = doneN && doneN < shots.length ? `从第 ${shots.findIndex(s => !s.done) + 1} 镜继续` : doneN === shots.length && doneN ? "重新生成全部" : "一键串联生成";
+    }
   };
-  const waitEnd = t => new Promise(res => { const iv = setInterval(() => { if (t.end) { clearInterval(iv); res(t.end); } }, 800); });
+  // 等这一镜结束；如果自动重试了，就等重试那张卡的结果
+  const waitEnd = t => new Promise(res => { const iv = setInterval(() => { let c = t; while (c.retriedBy) c = c.retriedBy; if (c.end && !c.retriedBy) { clearInterval(iv); res({ end: c.end, card: c }); } }, 800); });
   async function runStory() {
     if (sbRunning || !shots.length) return;
     if (shots.some(s => !s.p || s.p.startsWith("新镜头"))) return toast("每一镜都要写提示词：点镜头卡片里的文字直接改");
-    sbRunning = true; $("#sbRun").textContent = "串联生成中…"; shots.forEach(s => { s.done = false; s.prog = 0; s.outAsset = null; s.outThumb = null; });
+    let startAt = shots.findIndex(s => !s.done);
+    if (startAt < 0) startAt = 0;                                  // 全部做完了：从头再来
+    shots.slice(startAt).forEach(s => { s.done = false; s.prog = 0; s.outAsset = null; s.outThumb = null; });
+    sbRunning = true; $("#sbRun").textContent = "串联生成中…";
     log("app", `分镜串联开始：${shots.length} 镜，预估 ${shots.reduce((a, s) => a + shotCost(s), 0)} 点`);
-    let prevAsset = null, ok = true;
-    for (let i = 0; i < shots.length && ok; i++) {
+    let prevAsset = startAt > 0 ? shots[startAt - 1].outAsset : null, ok = true;
+    if (startAt > 0) log("app", `从第 ${startAt + 1} 镜接着跑，前 ${startAt} 镜已完成，不重做`);
+    for (let i = startAt; i < shots.length && ok; i++) {
       const s = shots[i]; s.run = true; renderStory();
       const args = { prompt: s.p, aspect: st.ar, model: "omni-1.2-flash", duration: s.d, resolution: st.res, count: 1, max_credits: Math.max(st.cap, shotCost(s)) };
       const seedAsset = i > 0 && links[i - 1] ? prevAsset : s.fromAsset;
@@ -480,17 +496,17 @@
       const t = await startJob({ kind: "video", args }, `分镜 第 ${i + 1} 镜`, shotCost(s), `gflow video ${args.mode} "${s.p.slice(0, 20)}…" --duration ${s.d} --resolution ${st.res}`);
       if (!t) { ok = false; break; }
       t.onTick = () => { s.prog = t.end ? 1 : ({ queued: .05, preparing: .2, submitted: .35, generating: .35 + .6 * (t.prog || 0) }[t.stage] || 0); const b = $(`#sbTrack .shot[data-i="${i}"] .bar i`); if (b) b.style.width = s.prog * 100 + "%"; };
-      const end = await waitEnd(t);
+      const { end, card } = await waitEnd(t);
       s.run = false;
       if (end !== "done") { ok = false; log("app", `第 ${i + 1} 镜没有完成（${ZH[end] || end}），分镜停在这里，后面的不再生成`, "bad"); break; }
       await loadMedia(false);
-      const out = items.find(x => !x.variant && (t.mediaIds || []).includes(x.flowId));
+      const out = items.find(x => !x.variant && (card.mediaIds || []).includes(x.flowId));
       if (!out) { ok = false; log("app", `第 ${i + 1} 镜完成了，但在媒体库里没找到成片，后面的不再生成`, "bad"); break; }
       s.done = true; s.outAsset = out.mediaId; s.outThumb = out.thumb; prevAsset = out.mediaId;
       if (i < shots.length - 1 && links[i]) log("app", `第 ${i + 1} 镜末帧交给第 ${i + 2} 镜做首帧`, "ok");
       renderStory();
     }
-    sbRunning = false; $("#sbRun").textContent = "一键串联生成"; renderStory();
+    sbRunning = false; renderStory();
     if (ok) { toast("分镜全部完成"); haptic(innerWidth / 2, innerHeight / 2, "分镜完成"); }
   }
   $("#sbRun").onclick = runStory;

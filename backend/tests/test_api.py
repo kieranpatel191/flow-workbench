@@ -184,3 +184,33 @@ async def test_failure_marked_not_charged_is_not_recorded(studio):
     studio.on_task_event(_ev("task.stage", a.task_id, stage="failed", may_have_spent=True,
                              error={"type": "https://gflow-cli.dev/errors/media-upload-rejected", "detail": "x", "charged": "no"}))
     assert studio.policy.today_spent() == 0
+
+
+async def test_upload_flake_is_retried_once(studio):
+    q = studio.hub.subscribe()
+    a = studio.submit(GenerateIn(args={"prompt": "a", "mode": "i2v"}, credits_est=4))
+    await _settle(studio, a.id, {"dispatched"})
+    flake = {"type": "https://gflow-cli.dev/errors/media-upload-rejected", "charged": "no",
+             "detail": "migrated host: no maseQ reply within 60s of choosing the file — the request left the page and Flow did not answer in time"}
+    studio.on_task_event(_ev("task.stage", a.task_id, stage="failed", may_have_spent=True, error=flake))
+    retry = next(j for j in studio.jobs.values() if j.retry_of == a.id)
+    assert retry.retries == 1 and retry.args == a.args
+    seen = []
+    while not q.empty():
+        seen.append(q.get_nowait())
+    assert any(e.type == "job.retry" and e.data["retry_of"] == a.id for e in seen)
+    assert studio.policy.today_spent() == 0                      # 明确未扣点：不记账
+    # 重试也失败：不再重试
+    await _settle(studio, retry.id, {"dispatched", "waiting_pace"}, timeout=1)
+    retry.task_id = retry.task_id or "t-retry"
+    studio.on_task_event(_ev("task.stage", retry.task_id, stage="failed", error=flake))
+    assert sum(1 for j in studio.jobs.values() if j.retry_of) == 1
+
+
+async def test_terms_dialog_is_not_retried(studio):
+    a = studio.submit(GenerateIn(args={"prompt": "a"}, credits_est=4))
+    await _settle(studio, a.id, {"dispatched"})
+    studio.on_task_event(_ev("task.stage", a.task_id, stage="failed", error={
+        "type": "https://gflow-cli.dev/errors/media-upload-rejected", "charged": "no",
+        "detail": "a dialog opened after the file was chosen and no maseQ request left the page"}))
+    assert not any(j.retry_of for j in studio.jobs.values())

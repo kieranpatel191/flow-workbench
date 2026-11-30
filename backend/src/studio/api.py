@@ -56,6 +56,16 @@ SYNC_KINDS = ("upscale", "character")
 CHAR_CACHE_S = 300
 
 
+def _is_upload_flake(error: Any) -> bool:
+    """上传请求发出去了但 Flow 没回（上游 KNOWN_ISSUES：约 1/4 的上传会这样，重跑通常就好，失败时不扣点）。
+    条款对话框挡住的那种（detail 里有 dialog）重试没用，不算。"""
+    if not isinstance(error, dict):
+        return False
+    t = str(error.get("type") or "").lower()
+    d = str(error.get("detail") or "").lower()
+    return t.endswith("media-upload-rejected") and error.get("charged") == "no" and "dialog" not in d
+
+
 def _is_flow_refusal(error: Any) -> bool:
     """gflow 把 Flow 的风控拒绝报成 waf-rejection（api/refusal.py），限流报成 rate-limit。"""
     if not isinstance(error, dict):
@@ -103,6 +113,8 @@ class Job:
     undo_until: float = 0.0
     approval: asyncio.Future[bool] | None = dataclasses.field(default=None, repr=False)
     spent_recorded: bool = False
+    retries: int = 0               # 已自动重试的次数（只在明确未扣点的上传失败时重试，最多 1 次）
+    retry_of: str | None = None
 
     def public(self) -> dict[str, Any]:
         d = dataclasses.asdict(self)
@@ -312,6 +324,8 @@ class Studio:
             self.policy.record_rejection()
             self.emit("pace.cooldown", active=True, left_s=self.policy.cooldown_left())
         job = next((j for j in self.jobs.values() if j.task_id == ev.task_id), None)
+        if job and stage == "failed" and job.retries == 0 and _is_upload_flake(task.get("error")):
+            self._retry(job, "上传没响应（Flow 没扣点），自动重试一次")
         if not job or job.spent_recorded or not job.credits_est:
             return
         # 完成的记账；失败或结果不明但「可能已扣点」的也按预估记账（宁多记，不漏记）
@@ -334,6 +348,14 @@ class Studio:
                   undo_until=time.time() + UNDO_WINDOW_S)
         self.jobs[job.id] = job
         self.emit("job.scheduled", job.id, undo_until=job.undo_until, credits_est=job.credits_est)
+        self._spawn(self._run_job(job))
+        return job
+
+    def _retry(self, old: Job, reason: str) -> Job:
+        job = Job(id=uuid.uuid4().hex[:12], tool=old.tool, args=dict(old.args), credits_est=old.credits_est,
+                  undo_until=time.time(), retries=old.retries + 1, retry_of=old.id)
+        self.jobs[job.id] = job
+        self.emit("job.retry", job.id, retry_of=old.id, reason=reason)
         self._spawn(self._run_job(job))
         return job
 
