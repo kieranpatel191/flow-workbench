@@ -54,7 +54,10 @@
     else if (t.end) { S.textContent = `${ZH[t.end] || t.end}${t.spent === false ? " · 未扣点" : t.spent ? " · 可能已扣点" : ""}`; S.classList.add(t.end === "cancelled" ? "warnc" : "badc"); }
     else if (t.approval) { S.textContent = "等你批准"; S.classList.add("warnc"); }
     else if (t.waiting) { S.textContent = `节奏控制 · 还要等 ${t.waiting} 秒`; S.classList.add("warnc"); }
-    else S.textContent = t.step ? `${t.step} · ${t.sec} 秒` : `${ZH[t.stage] || "排队"}${ci === L_GEN ? " · 约 " + Math.round(t.prog * 100) + "%（估计）" : ""} · ${t.sec} 秒`;
+    else {
+      const left = typeof etaLeft === "function" ? etaLeft(t) : null;
+      S.textContent = t.step ? `${t.step} · ${t.sec} 秒` : `${ZH[t.stage] || "排队"}${left != null ? ` · 约 ${fmtSec(left)}后完成` : ""} · 已 ${t.sec} 秒`;
+    }
     if (!el.classList.contains("open")) return;
     const nds = [...el.querySelectorAll(".nd")], sm = el.querySelector(".sm");
     nds.forEach((nd, i) => {
@@ -86,7 +89,7 @@
 
   // 让「生成中」的进度环按时间估计走（gflow 不报百分比）
   setInterval(() => tasks.forEach(t => {
-    if (t.live && !t.end && t.stage === "generating") { t.genSec = (t.genSec || 0) + 1; t.prog = Math.min(0.95, t.genSec / (EXPECT_S[t.kindGroup] || 60)); }
+    if (t.live && !t.end && t.stage === "generating") { t.genSec = (t.genSec || 0) + 1; const est = typeof etaTotal === "function" ? etaTotal(t) : (EXPECT_S[t.kindGroup] || 60); t.prog = Math.min(0.95, t.sec / est); }
   }), 1000);
 
   // ---------- 任务卡：来自工作台的请求 + gflow 数据库里的任务 ----------
@@ -132,7 +135,9 @@
 
   async function onDone(t) {
     t.sec = t.sec || 0;
+    if (typeof recordDuration === "function") recordDuration(t);
     await loadMedia(true);
+    if (typeof addNextShot === "function") addNextShot(t);
     const card = $(`#feed [data-id="${t.id}"] .src`), tile = $("#wall .tile");
     if (card && tile && tile._it) flyIn(card, tile, tile._it.seed);
     if (card) { const r = card.getBoundingClientRect(); haptic(r.left + r.width / 2, r.top + r.height / 2, "任务完成"); }
@@ -213,8 +218,9 @@
   async function startJob(req, label, c, cmd) {
     try {
       const job = await post("/api/generate", { ...req, credits_est: c });
+      if (req.args?.prompt) pushHistory(req.args.prompt);
       const t = liveTask({ id: "j" + job.id, src: "app", label, creditsShow: c == null ? "待核价" : c ? c + " 点" : "0 点", pending: true, pendLeft: 3, jobId: job.id,
-        kindGroup: req.kind === "image" ? "image" : "video", cmd });
+        kindGroup: req.kind === "image" ? "image" : req.kind === "upscale" ? "upscale" : "video", res: req.args?.resolution || "", cmd });
       byJob.set(job.id, t); openId = t.id; showR(true); setRP("act"); renderFeed(); pendingT = t;
       const ring = $(`#feed [data-id="${t.id}"] .undo-pill circle`); requestAnimationFrame(() => { if (ring) ring.style.strokeDashoffset = "44"; });
       t.timer = setInterval(() => { t.pendLeft = Math.max(0, t.pendLeft - 1); const ul = $(`#feed [data-id="${t.id}"] .ul`); if (ul) ul.textContent = t.pendLeft + " 秒后进入队列"; paint(t); if (!t.pendLeft) clearInterval(t.timer); }, 1000);
@@ -519,6 +525,103 @@
       if (it) { x.fromAsset = it.mediaId; x.fromThumb = it.thumb; x.p = ""; }
     });
     return _push(...xs);
+  };
+
+  // ======================= 贴心小功能（第一批） =======================
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem("fs." + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem("fs." + k, JSON.stringify(v)); } catch (e) {} },
+  };
+  function fmtSec(n) { n = Math.max(1, Math.round(n)); return n < 60 ? `${n} 秒` : `${Math.floor(n / 60)} 分${n % 60 ? ` ${n % 60} 秒` : ""}`; }
+
+  // ② 预计完成时间：按本机历史用时（同类任务的中位数）估计；没有历史时用保守默认值
+  const etaKey = t => `${t.kindGroup || "video"}|${t.res || ""}`;
+  function etaTotal(t) {
+    const hist = store.get("durations", []).filter(h => h.key === etaKey(t)).map(h => h.secs).sort((a, b) => a - b);
+    if (hist.length >= 2) return hist[Math.floor(hist.length / 2)];
+    return { image: 25, video: 85 }[t.kindGroup] || 85;
+  }
+  function etaLeft(t) {
+    if (t.pending || t.end || t.approval || t.waiting || t.step) return null;
+    if (!["queued", "preparing", "submitted", "generating"].includes(t.stage)) return null;
+    return Math.max(3, etaTotal(t) - t.sec);
+  }
+  function recordDuration(t) {
+    if (!t.live || !t.sec || t.sec < 5 || t.kindGroup === "upscale") return;
+    const h = store.get("durations", []); h.push({ key: etaKey(t), secs: t.sec, at: Date.now() });
+    store.set("durations", h.slice(-60));
+  }
+
+  // ① 完成卡片上直接「接着拍下一镜」：抓这条的末帧填进首帧，光标落到提示词
+  function addNextShot(t) {
+    if (t.kindGroup !== "video" || !t.mediaIds?.length) return;
+    const el = $(`#feed [data-id="${t.id}"] .tc-b > div`); if (!el || el.querySelector(".next-shot")) return;
+    const it = () => items.find(x => !x.variant && t.mediaIds.includes(x.flowId));
+    const bar = document.createElement("div"); bar.className = "tc-foot next-shot";
+    bar.innerHTML = `<button class="btn pri" data-a="next">接着拍下一镜</button><button class="btn" data-a="show">在作品里看</button>`;
+    bar.querySelector('[data-a="next"]').onclick = async e => {
+      e.stopPropagation(); const x = it(); if (!x) return toast("还没在媒体库里找到这条成片，稍等几秒再点");
+      setView("create"); await setWell("a", x, "末帧", e.currentTarget);
+      const p = $("#prompt"); p.value = ""; p.placeholder = "接下来发生什么？"; p.focus(); renderMirror();
+      toast("已把末帧放进首帧，写下一镜就行");
+    };
+    bar.querySelector('[data-a="show"]').onclick = e => {
+      e.stopPropagation(); const x = it(); setView("create");
+      const tl = [...$$("#wall .tile")].find(b => b._it === x); if (tl) { select(tl); tl.scrollIntoView({ block: "center", behavior: "smooth" }); }
+    };
+    el.append(bar);
+  }
+
+  // ③ 空格速览：从缩略图原位放大，直接播放真视频（图片显示原图）；← → 切换沿用设计稿的键位
+  const _quicklook = quicklook;
+  quicklook = function (b) {
+    const wasOpen = !!ql; _quicklook(b);
+    if (wasOpen || !ql || !b?._it?.mediaId) return;
+    const it = b._it, art = ql.q.querySelector(".art"); if (!art) return;
+    const src = `/api/media/${it.mediaId}/file`;
+    art.outerHTML = it.d
+      ? `<video class="art" src="${src}" poster="${it.thumb || ""}" autoplay loop playsinline style="width:100%;height:100%;object-fit:contain;background:#000"></video>`
+      : `<img class="art" src="${src}" alt="" style="width:100%;height:100%;object-fit:contain;background:#000">`;
+    const cap = ql.q.querySelector(".qc span"); if (cap) cap.textContent = it.p ? it.p.slice(0, 60) : it.t;
+  };
+
+  // ⑥ 提示词历史：↑ ↓ 翻以前写过的（光标在开头或框里为空时才翻，不打扰正常编辑）
+  let histIdx = -1, histDraft = "";
+  const pushHistory = p => { p = (p || "").trim(); if (!p) return; const h = store.get("prompts", []).filter(x => x !== p); h.unshift(p); store.set("prompts", h.slice(0, 50)); histIdx = -1; };
+  $("#prompt").addEventListener("keydown", e => {
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    const ta = e.target, h = store.get("prompts", []);
+    if (!h.length) return;
+    const atStart = ta.selectionStart === 0 && ta.selectionEnd === 0, atEnd = ta.selectionStart === ta.value.length;
+    if (e.key === "ArrowUp" && !(atStart || !ta.value)) return;
+    if (e.key === "ArrowDown" && (histIdx < 0 || !atEnd)) return;
+    e.preventDefault();
+    if (histIdx < 0) histDraft = ta.value;
+    histIdx = e.key === "ArrowUp" ? Math.min(h.length - 1, histIdx + 1) : histIdx - 1;
+    ta.value = histIdx < 0 ? histDraft : h[histIdx];
+    ta.selectionStart = ta.selectionEnd = e.key === "ArrowUp" ? 0 : ta.value.length;
+    renderMirror(); $("#pcount").textContent = histIdx < 0 ? `${ta.value.length} / 2000` : `历史 ${histIdx + 1} / ${h.length}`;
+  });
+
+  // ⑨ 今日额度温和提醒：用到八成时余额变橙，并给出 360p 的替代方案
+  let warned80 = false;
+  const _budRender2 = budRender;
+  budRender = function () {
+    _budRender2();
+    if (!S) return;
+    const used = S.budget.today, cap = S.budget.settings.daily_cap, ratio = cap ? used / cap : 0;
+    $("#todayTxt").style.color = ratio >= 1 ? "var(--bad)" : ratio >= 0.8 ? "var(--warn)" : "";
+    if (ratio >= 0.8 && !warned80) { warned80 = true; const r = $("#todayTxt").getBoundingClientRect(); haptic(r.left + r.width / 2, r.top + r.height / 2, "今日额度用到八成"); }
+  };
+  const _renderCost2 = renderCost;
+  renderCost = function () {
+    _renderCost2();
+    if (!S || st.mode === "t2i") return;
+    const cap = S.budget.settings.daily_cap, used = S.budget.today, c = st.quoted ?? cost();
+    if (c == null || !cap || used + c < cap * 0.8) return;
+    const left = Math.max(0, cap - used), one360 = MODELS["omni-1.2-flash"].price(st.dur, "360p") * st.n;
+    const tip = st.res === "360p" || !mm().res ? `今天还剩 ${left} 点` : `今天还剩 ${left} 点 · 改 360p 每次只要 ${one360} 点，还能出 ${Math.floor(left / one360)} 次`;
+    $("#costTag").insertAdjacentHTML("beforeend", `<span class="note" style="margin-left:6px;color:var(--warn)">${tip}</span>`);
   };
 
   // ---------- 项目分组：侧栏列出真实的 Flow 项目，点击按项目筛选作品 ----------
