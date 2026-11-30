@@ -260,17 +260,38 @@
   // 批准：后端要求批准时，落下表单，按住批准 / 拒绝
   function askLive(t, reasons, credits) {
     t.approval = true; paint(t);
-    approveOwn(credits ?? 0, (reasons || []).join("；") || "按你的设置需要批准", async () => {
-      try { await post(`/api/jobs/${t.jobId}/decision?approve=true`); t.approval = false; paint(t); } catch (e) { toast(e.message); }
-    });
-    const deny = $("#deny"); if (deny) deny.onclick = async () => { $("#sheetWrap").classList.remove("on"); try { await post(`/api/jobs/${t.jobId}/decision?approve=false`); } catch (e) {} };
+    const decide = async ok => {
+      try { await post(`/api/jobs/${t.jobId}/decision?approve=${ok}`); t.approval = false; addFixBar(t, []); paint(t); }
+      catch (e) { toast(e.message); }
+    };
+    approveOwn(credits ?? 0, (reasons || []).join("；") || "按你的设置需要批准", () => decide(true));
+    // 弹窗里写清是谁要花：工作台自己，还是 Agent
+    const who = $("#sheet .who");
+    if (who) {
+      who.querySelector(".src").className = `src ${t.src}`; who.querySelector(".src").innerHTML = SRCI[t.src] || SRCI.app;
+      who.querySelector(":scope > div > span").textContent = `${t.src === "mcp" ? "Agent（MCP）" : "工作台"} · ${(t.prompt || t.label || "").slice(0, 24)}`;
+    }
+    const deny = $("#deny"); if (deny) deny.onclick = () => { $("#sheetWrap").classList.remove("on"); decide(false); };
+    // 按 Esc 关掉弹窗也不会丢：卡片上留着「批准 / 拒绝」
+    addFixBar(t, [{ l: "查看并批准", f: () => askLive(t, reasons, credits) }, { l: "拒绝", f: () => decide(false) }]);
   }
 
   // ---------- 实时事件 ----------
   function connect() {
     const es = new EventSource("/api/events");
     const on = (type, fn) => es.addEventListener(type, e => { try { fn(JSON.parse(e.data)); } catch (err) { console.error(type, err); } });
-    on("job.scheduled", ev => { const t = byJob.get(ev.task_id); if (t) t.pendLeft = Math.max(0, Math.round(ev.data.undo_until - Date.now() / 1000)); });
+    on("job.scheduled", ev => {
+      let t = byJob.get(ev.task_id);
+      // Agent 经 studio mcp 发起的请求：工作台里没有对应的卡片，在这里建一张
+      if (!t && ev.data.source === "mcp") {
+        const c = ev.data.credits_est;
+        t = liveTask({ id: "j" + ev.task_id, src: "mcp", label: `Agent · ${kindLabel(ev.data.kind)}${ev.data.label ? " · " + ev.data.label.slice(0, 14) : ""}`,
+          prompt: ev.data.label, creditsShow: c == null ? "待核价" : c + " 点", jobId: ev.task_id, kindGroup: ev.data.kind === "image" ? "image" : "video",
+          cmd: `studio mcp · flow_generate_${ev.data.kind === "image" ? "image" : "video"}` });
+        byJob.set(ev.task_id, t); log("mcp", `#${ev.task_id.slice(0, 6)} Agent 发起：${kindLabel(ev.data.kind)}${c != null ? `，约 ${c} 点` : ""}`);
+      }
+      if (t) t.pendLeft = Math.max(0, Math.round(ev.data.undo_until - Date.now() / 1000));
+    });
     on("job.undone", ev => { const t = byJob.get(ev.task_id); if (t && !t.end) { t.end = "undo"; t.failAt = 0; paint(t); } });
     on("pace.wait", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; t.waiting = ev.data.wait_s; t.waitNote = ev.data.reason; paint(t); renderMini(); });
     on("spend.approval", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; askLive(t, ev.data.reasons, ev.data.credits); });
@@ -353,6 +374,12 @@
     catch (e) { toast("设置没保存：" + e.message); }
     refreshState();
   }
+  // 设置里的节奏建议：用后端按真实提交与被拒记录算出来的（设计稿里是示例数据）
+  suggestion = function () {
+    const g = S?.pace?.suggestion; if (!g) return { m: "std", t: "建议保持「标准」，被拒后冷却 30 分钟", r: "还没读到后端数据。", cool: 30 };
+    const name = (GOV.modes[g.tier] || {}).n || g.tier;
+    return { m: g.tier, t: `建议${g.tier === GOV.mode ? "保持" : "切到"}「${name}」，被拒后冷却 ${g.cooldown_min} 分钟`, r: g.reason, cool: g.cooldown_min };
+  };
   const _close = prefsClose; prefsClose = function () { _close(); pushSettings(); };
   $("#pfClose").onclick = () => prefsClose();
   $("#prefsWrap").addEventListener("click", e => { if (e.target.id === "prefsWrap") pushSettings(); });
@@ -936,6 +963,14 @@
   call("/api/state").then(s => {
     const recent = s.tasks.slice(0, 12).reverse();
     recent.forEach(tv => fromTaskView(tv, false, true));
+    // 刷新页面或重开应用时，还在等你批准的请求（常见于 Agent 发起的）要重新摆出来，不然没人批
+    (s.jobs || []).filter(j => j.state === "awaiting_approval" && !byJob.has(j.id)).forEach(j => {
+      const src = j.source === "mcp" ? "mcp" : "app", kind = j.tool === "gflow_generate_image" ? "image" : "video";
+      const t = liveTask({ id: "j" + j.id, src, label: `${src === "mcp" ? "Agent · " : ""}${kindLabel(kind)}${j.label ? " · " + j.label.slice(0, 14) : ""}`,
+        prompt: j.label, creditsShow: j.credits_est == null ? "待核价" : j.credits_est + " 点", jobId: j.id, kindGroup: kind });
+      byJob.set(j.id, t);
+      askLive(t, [j.reason || "按你的设置需要批准"], j.credits_est);
+    });
     log("app", `已连接工作台后端 · gflow ${s.engine.running ? "运行中" : "未运行"} · 近期任务 ${s.tasks.length} 个`, s.engine.running ? "ok" : "bad");
   }).catch(() => log("app", "连不上工作台后端", "bad"));
   connect();

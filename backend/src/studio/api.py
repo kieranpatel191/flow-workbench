@@ -205,11 +205,12 @@ class Job:
     spent_recorded: bool = False
     retries: int = 0               # 已自动重试的次数（只在明确未扣点的上传失败时重试，最多 1 次）
     retry_of: str | None = None
+    source: Literal["app", "mcp"] = "app"   # 谁发起的：工作台界面 / Agent（经 studio mcp）
+    label: str = ""                         # 给界面看的一句话（提示词开头）
 
     def public(self) -> dict[str, Any]:
-        d = dataclasses.asdict(self)
-        d.pop("approval", None)
-        return d
+        # 不能用 dataclasses.asdict：它会深拷贝等待批准用的 Future，抛 TypeError（批准接口因此返回过 500）
+        return {f.name: getattr(self, f.name) for f in dataclasses.fields(self) if f.name != "approval"}
 
 
 TOOLS = {
@@ -225,6 +226,7 @@ class GenerateIn(BaseModel):
     kind: Literal["video", "image", "extend", "upscale", "character"] = "video"
     args: dict[str, Any] = Field(default_factory=dict, description="原样传给 gflow 的 MCP 工具参数")
     credits_est: int | None = Field(default=None, description="预估或已核价的点数；未知填 null")
+    source: Literal["app", "mcp"] = Field(default="app", description="app：工作台界面；mcp：Agent 经 studio mcp 发起，按 Agent 规则管")
 
 
 class QuoteIn(BaseModel):
@@ -434,7 +436,7 @@ class Studio:
         # 完成的记账；失败或结果不明但「可能已扣点」的也按预估记账（宁多记，不漏记）
         charged_no = (task.get("error") or {}).get("charged") == "no"   # gflow 明确说没扣点（如上传被拒）
         if stage == "done" or (stage in ("failed", "unknown") and task.get("may_have_spent") is not False and not charged_no):
-            self.policy.record_spend("app", ev.task_id, job.credits_est)
+            self.policy.record_spend(job.source, ev.task_id, job.credits_est)
         job.spent_recorded = True  # 已结算：不再算在途
 
     def committed(self, exclude: str | None = None) -> int:
@@ -447,16 +449,18 @@ class Studio:
     def submit(self, body: GenerateIn) -> Job:
         tool = TOOLS[body.kind]
         args = dict(body.args) if body.kind in SYNC_KINDS else {**body.args, "wait": False}
+        label = str(body.args.get("prompt") or body.args.get("name") or "")[:40]
         job = Job(id=uuid.uuid4().hex[:12], tool=tool, args=args, credits_est=body.credits_est,
-                  undo_until=time.time() + UNDO_WINDOW_S)
+                  undo_until=time.time() + UNDO_WINDOW_S, source=body.source, label=label)
         self.jobs[job.id] = job
-        self.emit("job.scheduled", job.id, undo_until=job.undo_until, credits_est=job.credits_est)
+        self.emit("job.scheduled", job.id, undo_until=job.undo_until, credits_est=job.credits_est,
+                  source=job.source, kind=body.kind, label=label)
         self._spawn(self._run_job(job))
         return job
 
     def _retry(self, old: Job, reason: str) -> Job:
         job = Job(id=uuid.uuid4().hex[:12], tool=old.tool, args=dict(old.args), credits_est=old.credits_est,
-                  undo_until=time.time(), retries=old.retries + 1, retry_of=old.id)
+                  undo_until=time.time(), retries=old.retries + 1, retry_of=old.id, source=old.source, label=old.label)
         self.jobs[job.id] = job
         self.emit("job.retry", job.id, retry_of=old.id, reason=reason)
         self._spawn(self._run_job(job))
@@ -486,13 +490,13 @@ class Studio:
         if job.state == "undone":
             return
         # 2) 预算与批准（在途的点数算进去，防止几个请求一起把每日上限冲破）
-        d = self.policy.check_spend("app", job.credits_est, committed=self.committed(exclude=job.id))
+        d = self.policy.check_spend(job.source, job.credits_est, committed=self.committed(exclude=job.id))
         if d.action == "block":
             job.state, job.reason = "rejected", "；".join(d.reasons)
             self.emit("job.rejected", job.id, reasons=list(d.reasons))
             return
         if d.action == "approve":
-            job.state = "awaiting_approval"
+            job.state, job.reason = "awaiting_approval", "；".join(d.reasons)
             job.approval = asyncio.get_running_loop().create_future()
             self.emit("spend.approval", job.id, reasons=list(d.reasons), credits=job.credits_est)
             if not await job.approval:
@@ -502,15 +506,15 @@ class Studio:
         # 3) 节奏。判定通过后立刻占位记一次提交（在任何 await 之前），避免两个请求同时通过
         job.state = "waiting_pace"
         while True:
-            p = self.policy.check_pace("app")
+            p = self.policy.check_pace(job.source)
             if p.ok:
-                self.policy.record_submission("app", job.id)
+                self.policy.record_submission(job.source, job.id)
                 break
             job.reason = p.reason
             self.emit("pace.wait", job.id, wait_s=p.wait_s, reason=p.reason, cooling=p.cooling)
             await asyncio.sleep(min(max(p.wait_s, 1), 5))
         # 等节奏期间可能跨了天、改了设置或关了开关：交出前再查一次，只认「拦下」
-        final = self.policy.check_spend("app", job.credits_est, committed=self.committed(exclude=job.id))
+        final = self.policy.check_spend(job.source, job.credits_est, committed=self.committed(exclude=job.id))
         if final.action == "block":
             job.state, job.reason = "rejected", "；".join(final.reasons)
             self.emit("job.rejected", job.id, reasons=list(final.reasons))
@@ -533,7 +537,8 @@ class Studio:
             self.emit("job.error", job.id, error=job.reason)
             return
         job.task_id, job.state = task_id, "dispatched"
-        self.app_ids.add(str(task_id))
+        if job.source == "app":
+            self.app_ids.add(str(task_id))
         self.emit("job.dispatched", job.id, task_id=task_id)
 
     async def _run_sync_tool(self, job: Job) -> None:
@@ -573,7 +578,8 @@ class Studio:
             "tasks": [dataclasses.asdict(t) for t in self.watcher.latest()],
             "jobs": [j.public() for j in self.jobs.values() if j.state not in ("undone",)][-50:],
             "pace": {"settings": dataclasses.asdict(pace), "heat": self.policy.heat(),
-                     "next": dataclasses.asdict(self.policy.check_pace("app"))},
+                     "next": dataclasses.asdict(self.policy.check_pace("app")),
+                     "suggestion": self.policy.suggestion()},
             "budget": {"settings": dataclasses.asdict(budget), "today": self.policy.today_spent(),
                        "month": self.policy.month_spent()},
             "terminal_stages": sorted(TERMINAL_STAGES),
@@ -635,6 +641,21 @@ def create_app(studio: Studio | None = None) -> FastAPI:
     @app.post("/api/generate")
     async def generate(body: GenerateIn) -> dict[str, Any]:
         return s.submit(body).public()
+
+    @app.get("/api/jobs/{job_id}")
+    async def job_status(job_id: str) -> dict[str, Any]:
+        """一个请求的完整状态：排定/等批准/等节奏/已交给 gflow，以及交出后 gflow 那边的阶段、成片和错误。"""
+        job = s.jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, "没有这个请求（后端重启过的话，请求记录会清空）")
+        out = job.public()
+        tv = next((t for t in s.watcher.latest() if job.task_id and t.id == job.task_id), None)
+        out["task"] = dataclasses.asdict(tv) if tv else None
+        if tv and tv.media_ids:
+            ids = set(tv.media_ids)
+            out["media"] = [{"id": m["id"], "kind": m.get("kind"), "path": m.get("path")}
+                            for m in s.media.list(limit=200) if m.get("media_id") in ids and m.get("exists", True)]
+        return out
 
     @app.post("/api/jobs/{job_id}/undo")
     async def undo(job_id: str) -> dict[str, Any]:

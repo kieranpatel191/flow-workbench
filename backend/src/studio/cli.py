@@ -1,7 +1,8 @@
 """studio 命令行。
 
-  studio serve [--port 8765]   启动工作台后端（会拉起 gflow serve）
+  studio serve [--port 8780]   启动工作台后端（会拉起 gflow serve）
   studio watch                  在终端里实时看所有入口的任务（只读 gflow 数据库，不需要后端在跑）
+  studio mcp                    给 AI Agent 用的 MCP 服务（stdio），生成照样经过工作台的预算、批准与节奏
 """
 
 from __future__ import annotations
@@ -56,9 +57,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8780)))
     w = sub.add_parser("watch", help="实时看所有入口的任务")
     w.add_argument("--interval", type=float, default=0.5)
+    sub.add_parser("mcp", help="给 AI Agent 用的 MCP 服务（stdio）")
     a = ap.parse_args(argv)
     if a.cmd == "serve":
         _serve(a.port)
+    elif a.cmd == "mcp":
+        from studio.agent_mcp import run
+
+        run()
     elif a.cmd == "watch":
         try:
             asyncio.run(_watch(a.interval))
