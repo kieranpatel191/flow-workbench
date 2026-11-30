@@ -75,6 +75,53 @@ def _is_flow_refusal(error: Any) -> bool:
     return t.endswith("waf-rejection") or t.endswith("rate-limit") or "unusual activity" in d
 
 
+# ---------- 只让本机的工作台、CLI 调用 ----------
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1", "testserver"}   # testserver：测试客户端
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def _host_only(value: str) -> str:
+    v = value.strip().lower()
+    if v.startswith("["):
+        return v[: v.find("]") + 1] if "]" in v else v
+    return v.rsplit(":", 1)[0] if v.count(":") == 1 else v
+
+
+class LocalOnly:
+    """后端会花积分、会动 Flow 上的作品，只接受本机来源的请求：
+    - Host 必须是本机地址（挡 DNS 重绑定：外站域名解析到 127.0.0.1 再来读写）；
+    - 会改东西的请求如果带了 Origin，必须来自本机页面（挡任意网页偷偷 POST 过来）。
+    CLI（httpx）不带 Origin，照常放行；Mac 应用的窗口就是 http://127.0.0.1:端口，同源。"""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        host = _host_only(headers.get("host", ""))
+        reason = None
+        if host not in LOOPBACK_HOSTS:
+            reason = "只接受本机地址的请求"
+        elif scope.get("method", "GET") not in SAFE_METHODS:
+            origin = headers.get("origin")
+            if origin and origin != "null":
+                o = origin.lower()
+                ohost = _host_only(o.split("://", 1)[-1].split("/", 1)[0])
+                if not (o.startswith(("http://", "https://")) and ohost in LOOPBACK_HOSTS) and o != "tauri://localhost":
+                    reason = "拒绝来自其他网站的请求"
+            elif origin == "null" or headers.get("sec-fetch-site") == "cross-site":
+                reason = "拒绝来自其他网站的请求"
+        if reason:
+            body = json.dumps({"detail": reason}, ensure_ascii=False).encode()
+            await send({"type": "http.response.start", "status": 403,
+                        "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+            await send({"type": "http.response.body", "body": body})
+            return
+        await self.app(scope, receive, send)
+
+
 # ---------- 事件总线 ----------
 class IdSet:
     """一组 ID，存成一个小 JSON 文件（按加入顺序，最多保留 limit 个）。"""
@@ -111,7 +158,8 @@ class IdSet:
         self._save()
 
     def discard(self, x: str) -> None:
-        if self._ids.pop(x, 1) is None:
+        if x in self._ids:
+            del self._ids[x]
             self._save()
 
 
@@ -545,6 +593,7 @@ def create_app(studio: Studio | None = None) -> FastAPI:
 
     app = FastAPI(title="Flow 工作台", lifespan=lifespan)
     app.state.studio = s
+    app.add_middleware(LocalOnly)
 
     # 界面：仓库里的 app/ 目录（可用 FLOW_STUDIO_APP_DIR 改）。打开 http://127.0.0.1:8780/ 就是工作台
     app_dir = Path(os.environ.get("FLOW_STUDIO_APP_DIR", Path(__file__).resolve().parents[3] / "app"))
@@ -734,7 +783,7 @@ def create_app(studio: Studio | None = None) -> FastAPI:
     # ---------- 收进 Flow 废纸篓 / 恢复（上游注明不扣点、可恢复） ----------
     @app.post("/api/media/{asset_id}/trash")
     async def trash(asset_id: str) -> dict[str, Any]:
-        item = next((m for m in s.media.list() if m["id"] == asset_id), None)
+        item = next((m for m in s.media.list(limit=1000) if m["id"] == asset_id), None)
         if item is None or asset_id.startswith("d_"):
             raise HTTPException(404, "没有这个作品，或它不是 Flow 上的原片")
         args = {"media_id": item["media_id"], "confirm": True}
@@ -753,7 +802,7 @@ def create_app(studio: Studio | None = None) -> FastAPI:
 
     @app.post("/api/media/{asset_id}/restore")
     async def restore(asset_id: str) -> dict[str, Any]:
-        item = next((m for m in s.media.list(include_hidden=True) if m["id"] == asset_id), None)
+        item = next((m for m in s.media.list(limit=1000, include_hidden=True) if m["id"] == asset_id), None)
         if item is None:
             raise HTTPException(404, "没有这个作品")
         args = {"media_id": item["media_id"]}

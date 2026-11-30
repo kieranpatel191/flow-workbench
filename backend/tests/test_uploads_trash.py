@@ -172,3 +172,20 @@ async def test_dispatched_job_is_remembered_as_app(monkeypatch):
     s2 = Studio(engine=RecEngine(), policy=Policy(PolicyStore(":memory:")), reader=NoReader(),  # type: ignore[arg-type]
                 media=FakeMedia(), start_engine=False)  # type: ignore[arg-type]
     assert "q-123" in s2._app_task_ids()
+
+
+def test_rejects_foreign_host_and_cross_site_writes():
+    c, s = make()
+    # DNS 重绑定：外站域名解析到本机
+    assert c.get("/api/state", headers={"host": "evil.example:8780"}).status_code == 403
+    # 别的网站偷偷 POST
+    assert c.post("/api/media/a1/trash", headers={"origin": "https://evil.example"}).status_code == 403
+    assert c.post("/api/media/a1/trash", headers={"origin": "null"}).status_code == 403
+    assert c.post("/api/media/a1/trash", headers={"sec-fetch-site": "cross-site"}).status_code == 403
+    assert s.engine.calls == []
+    # 本机页面、Mac 应用、CLI（不带 Origin）照常可用
+    assert c.post("/api/media/a1/trash", headers={"origin": "http://127.0.0.1:8780"}).status_code == 200
+    assert c.post("/api/media/a1/restore", headers={"origin": "tauri://localhost"}).status_code == 200
+    assert c.post("/api/media/a1/trash").status_code == 200
+    assert c.get("/api/state", headers={"host": "127.0.0.1:8780"}).status_code == 200
+    assert c.get("/api/state", headers={"host": "localhost"}).status_code == 200

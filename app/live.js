@@ -614,6 +614,7 @@
   // ⑥ 提示词历史：↑ ↓ 翻以前写过的（光标在开头或框里为空时才翻，不打扰正常编辑）
   let histIdx = -1, histDraft = "";
   const pushHistory = p => { p = (p || "").trim(); if (!p) return; const h = store.get("prompts", []).filter(x => x !== p); h.unshift(p); store.set("prompts", h.slice(0, 50)); histIdx = -1; };
+  $("#prompt").addEventListener("input", () => { histIdx = -1; });   // 自己动手改了，就从这一版重新开始翻
   $("#prompt").addEventListener("keydown", e => {
     if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
     const ta = e.target, h = store.get("prompts", []);
@@ -762,7 +763,7 @@
           : [{ l: "去调单次上限", f: () => { setView("create"); openFold("#fQ"); } }]);
     }
     if (has("insufficient-credits", "insufficient credits")) return R("积分不够", "账户里的积分不够这一次。", [{ l: "刷新余额", f: async () => { await loadCredits(true); toast("余额 " + nf(balance) + " 点"); } }]);
-    if (has("waf", "rate-limit", "rate limit", "recaptcha", "429")) return R("Flow 嫌太快", "Flow 暂时拒绝了提交，通常是提交太频繁。工作台已自动冷却，冷却结束后再来就行。",
+    if (has("waf", "rate-limit", "rate limit", "recaptcha", "http 429", "status 429")) return R("Flow 嫌太快", "Flow 暂时拒绝了提交，通常是提交太频繁。工作台已自动冷却，冷却结束后再来就行。",
       [{ l: "切到稳妥节奏", f: async () => { GOV.mode = "safe"; await pushSettings(); toast("节奏已切到「稳妥」"); } }, ...again]);
     if (has("upload-terms", "dialog opened")) return R("要点一次同意", "Flow 弹出了上传条款确认（每个账号只出现一次），需要你本人在 Flow 页面上点同意。点过之后再来一次就行。",
       [{ l: "打开 Flow", f: () => window.open("https://labs.google/fx/tools/flow", "_blank") }, ...again]);
