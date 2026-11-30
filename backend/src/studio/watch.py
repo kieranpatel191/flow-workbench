@@ -588,6 +588,9 @@ class GflowDbReader:
                 # 不是一次生成：图生图/图生视频自动上传参考图时写的记录（services/reference_uploads.py:151）
                 if mode in _NON_TASK_MODES:
                     continue
+                # 核价（--max-credits 0）在提交前被拦下，没扣点，不是一次生成
+                if str(row["error_type"] or "").endswith("credit-cap-exceeded"):
+                    continue
 
                 raw_status = str(row["status"])
                 stage = map_stage(raw_status, from_operations=True)

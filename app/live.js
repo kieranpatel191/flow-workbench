@@ -295,7 +295,7 @@
       items = list.filter(m => m.exists).reverse().map(m => ({
         mediaId: m.id, seed: hashSeed(m.id), t: m.prompt_preview ? m.prompt_preview.slice(0, 16) : (m.kind === "video" ? "视频" : "图片"),
         d: m.kind === "video" ? Math.max(1, Math.round(m.duration_s || 4)) : 0, src: (m.command || "").startsWith("worker") ? "mcp" : "term", proj: "all",
-        p: m.prompt_preview || "", model: m.model || "—", res: m.kind === "video" ? "" : "图片", c: 0, path: m.path, thumb: `/api/media/${m.id}/thumb?w=480`, born: born && !known.has(m.id) }));
+        p: m.prompt_preview || "", model: m.model || "—", res: m.kind === "video" ? "" : "图片", c: null, created: m.created_at, path: m.path, thumb: `/api/media/${m.id}/thumb?w=480`, born: born && !known.has(m.id) }));
       renderWall();
       $("#nAll").textContent = items.length;
     } catch (e) { if (e.status !== 404) toast("媒体库读不出来：" + e.message); }

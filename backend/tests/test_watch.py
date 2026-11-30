@@ -929,3 +929,20 @@ def test_reference_upload_operations_are_not_tasks(
         ids = {t.id for t in reader.snapshot()}
     assert "op:op-gen" in ids
     assert "op:op-upload" not in ids
+
+
+def test_quote_refusals_are_not_tasks(gflow_db_path: Path, gflow_store: DataStore) -> None:
+    """零扣点核价会留下一条 credit-cap-exceeded 的失败记录，它不是任务。"""
+    drepo = DataRepository(gflow_store)
+    drepo.insert_operation(
+        OperationRecord(
+            id="op-quote", profile_name="default", flow_project_id="proj-1", command="video t2v",
+            mode=OperationKind.T2V, status=OperationStatus.FAILED, flow_operation_id=None,
+            flow_batch_id=None, prompt="x", prompt_hash=None, prompt_redacted=False, model=None,
+            aspect_ratio=None, error_type="credit-cap-exceeded",
+            error_detail="Flow quoted 4 credits, exceeding the maximum of 0.",
+            started_at="2026-11-30T03:00:00.000Z",
+        )
+    )
+    with GflowDbReader(gflow_db_path) as reader:
+        assert "op:op-quote" not in {t.id for t in reader.snapshot()}
