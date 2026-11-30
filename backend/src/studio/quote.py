@@ -219,8 +219,9 @@ def _build_extend_cmd(args: dict[str, Any]) -> tuple[list[str] | None, str | Non
         for ref in refs:
             if isinstance(ref, str) and ref.strip():
                 opts.extend(["--ref", ref.strip()])
-    # 强制零扣点
-    opts.extend(["--max-credits", "0", "--json"])
+    # 强制零扣点。--yes 只跳过交互确认（否则无人输入会直接中止，读不到报价）；
+    # 新版 Flow 上 extend 在设了 --max-credits 时于提交前读报价，超过 0 即拒绝（上游 cli 说明）
+    opts.extend(["--yes", "--max-credits", "0", "--json"])
     if "--" in cmd:   # 选项放在 -- 之前
         i = cmd.index("--")
         cmd = cmd[:i] + opts + cmd[i:]

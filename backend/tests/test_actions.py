@@ -25,6 +25,8 @@ def test_extend_quote_cmd_is_zero_cap():
     assert cmd[2:5] == ["extend", "abc-uuid", "she turns"]
     assert cmd[cmd.index("--max-credits") + 1] == "0" and cmd.count("--max-credits") == 1
     assert "99" not in cmd and cmd[cmd.index("--duration") + 1] == "6"
+    # 跳过确认只允许和零上限一起出现
+    assert "--yes" in cmd and cmd[cmd.index("--max-credits") + 1] == "0"
 
 
 def test_extend_quote_needs_source():

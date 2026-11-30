@@ -105,7 +105,19 @@
       if (extra?.may_have_spent !== undefined) t.spent = extra.may_have_spent;
       if (stage !== "done") t.notes.push({ at: t.reached, c: stage === "cancelled" ? "info" : "bad", k: stage === "cancelled" ? "cancelled" : "failed",
         text: stage === "cancelled" ? "提交前取消，没有扣点。" : `${ZH[stage]}。${extra?.error?.detail || extra?.error?.type || ""}${extra?.may_have_spent === false ? " 没有扣点。" : extra?.may_have_spent ? " 可能已扣点，不会自动重新提交。" : ""}` });
-      if (stage === "done") { onDone(t); }
+      if (stage === "done" && prev && prev !== "done") { onDone(t); }   // 只在亲眼看到完成时才飞入、震动
+      // 超分：Flow 对这条不提供所要的清晰度时，改用它提供的最高免费档（720p / 1080p 实测不扣积分；4K 要钱，不自动）
+      if (stage === "failed" && t.upscale && !t.upscale.retried) {
+        const m = /lists ([0-9a-z, ]+)/i.exec(extra?.error?.detail || "");
+        const offered = m ? m[1].split(/[, ]+/).map(x => x.trim().toLowerCase()) : [];
+        const best = ["1080p", "720p"].find(x => offered.includes(x) && x !== t.upscale.scale);
+        if (best) {
+          t.notes.push({ at: t.reached, c: "info", k: "cancelled", text: `Flow 对这条只提供到 ${best}，已自动改为 ${best} 超分（不扣积分）。` });
+          log("app", `超分：Flow 只提供 ${offered.join(" / ")}，改用 ${best}`, "warn");
+          startJob({ kind: "upscale", args: { media_id: t.upscale.media_id, scale: best } }, `超分 ${best} · ${t.upscale.title}`, 0, `gflow video upscale ${t.upscale.media_id} --scale ${best}`)
+            .then(nt => { if (nt) nt.upscale = { ...t.upscale, scale: best, retried: true }; });
+        }
+      }
     }
     if (prev !== stage) log(t.src, `#${shortId(t)} ${ZH[prev] || "新任务"} → ${ZH[stage] || stage}`, stage === "done" ? "ok" : ["failed", "unknown"].includes(stage) ? "bad" : "");
     t.pending = false; paint(t); feedSummary(); renderMini();
@@ -135,11 +147,48 @@
     refreshState(); loadCredits(true);
   }
 
+  // 「等价命令」里用真实的首帧、尾帧路径（设计稿里是占位路径）
+  const _renderMirror = renderMirror;
+  renderMirror = function () {
+    _renderMirror();
+    const a = $("#wA")?._it?.path, b = st.wB?.path, m = $("#mirror");
+    if (!m) return;
+    let h = m.innerHTML;
+    if (a) h = h.split("~/flow/首帧.png").join(esc(a)).split("~/flow/参考1.png").join(esc(a));
+    if (b) h = h.split("~/flow/尾帧.png").join(esc(b));
+    m.innerHTML = h;
+  };
+
+  // 延长没有价目表：没核价前不显示生成的预估价
+  const _renderCost = renderCost;
+  renderCost = function () {
+    _renderCost();
+    if (typeof extendCtx !== "undefined" && extendCtx && st.quoted == null) {
+      $("#costBig").textContent = "—"; $("#costTag").innerHTML = '<span class="tag est">延长要先核价</span>';
+    }
+  };
+
+  // ---------- 延长：创作卡进入「接着拍」状态 ----------
+  let extendCtx = null;
+  function setExtend(it) {
+    extendCtx = it;
+    $("#extChip")?.remove();
+    if (!it) { $("#prompt").placeholder = "描述画面。按 / 随时回到这里"; sync(); return; }
+    const c = document.createElement("button"); c.id = "extChip"; c.className = "chip"; c.setAttribute("aria-pressed", "true");
+    c.innerHTML = `<i style="background:var(--accent)"></i>延长：${esc(it.t.slice(0, 12))} <span aria-hidden="true">✕</span>`; c.title = "点一下取消延长";
+    c.onclick = () => setExtend(null);
+    $(".comp-top").insertBefore(c, $("#modeHint"));
+    $("#modeHint").textContent = "写接下来发生什么；3–10 秒；先核价";
+    $("#prompt").value = ""; $("#prompt").placeholder = "接下来发生什么？例如：狐狸转身走进林子，镜头跟上";
+    st.dur = Math.min(10, Math.max(3, st.dur)); st.quoted = null; renderCost(); $("#prompt").focus();
+  }
+
   // 工作台发起：覆盖设计稿的 submit / undo
   function buildArgs() {
     const img = st.mode === "t2i", m = mm();
     const prompt = $("#prompt").value.trim();
     if (!prompt) throw new Error("先写一句提示词");
+    if (extendCtx) return { kind: "extend", args: { source: extendCtx.flowId, prompt, duration: Math.min(10, Math.max(3, st.dur)), aspect: st.ar } };
     if (img) return { kind: "image", args: { prompt, model: st.imodel, aspect: st.ar, count: st.n } };
     const args = { prompt, mode: st.mode, aspect: st.ar, model: st.model, duration: st.dur, count: st.n, max_credits: st.cap };
     if (m.res) args.resolution = st.res;
@@ -150,18 +199,24 @@
   }
   submit = async function () {
     let req; try { req = buildArgs(); } catch (e) { return toast(e.message); }
-    const c = st.mode === "t2i" ? 0 : (st.quoted ?? cost());
+    const c = st.mode === "t2i" ? 0 : (st.quoted ?? (extendCtx ? null : cost()));
     if (c != null && c > st.cap) { toast(`预计 ${c} 点，超过上限 ${st.cap} 点。调高上限或降低规格`); openFold("#fQ"); return; }
+    const label = extendCtx ? `延长 · ${extendCtx.t.slice(0, 10)}` : `${kindLabel(st.mode)} × ${st.n}`;
+    const cmd = extendCtx ? `gflow video extend ${extendCtx.flowId} "${req.args.prompt.slice(0, 24)}…" --duration ${req.args.duration}` : $("#mirror").innerText.split("\n# 出片后")[0].replace(/\s+/g, " ").trim();
+    await startJob(req, label, c, cmd);
+    if (extendCtx) setExtend(null);
+  };
+  async function startJob(req, label, c, cmd) {
     try {
       const job = await post("/api/generate", { ...req, credits_est: c });
-      const label = `${kindLabel(st.mode)} × ${st.n}`;
-      const t = liveTask({ id: "j" + job.id, src: "app", label, creditsShow: c == null ? "待核价" : c ? c + " 点" : "0 点", pending: true, pendLeft: 3, jobId: job.id, kindGroup: req.kind,
-        cmd: $("#mirror").innerText.split("\n# 出片后")[0].replace(/\s+/g, " ").trim() });
+      const t = liveTask({ id: "j" + job.id, src: "app", label, creditsShow: c == null ? "待核价" : c ? c + " 点" : "0 点", pending: true, pendLeft: 3, jobId: job.id,
+        kindGroup: req.kind === "image" ? "image" : "video", cmd });
       byJob.set(job.id, t); openId = t.id; showR(true); setRP("act"); renderFeed(); pendingT = t;
       const ring = $(`#feed [data-id="${t.id}"] .undo-pill circle`); requestAnimationFrame(() => { if (ring) ring.style.strokeDashoffset = "44"; });
       t.timer = setInterval(() => { t.pendLeft = Math.max(0, t.pendLeft - 1); const ul = $(`#feed [data-id="${t.id}"] .ul`); if (ul) ul.textContent = t.pendLeft + " 秒后进入队列"; paint(t); if (!t.pendLeft) clearInterval(t.timer); }, 1000);
       log("app", `#${job.id.slice(0, 6)} 已排定，3 秒后进入队列（⌘Z 撤回）`);
-    } catch (e) { toast("没有提交：" + e.message); }
+      return t;
+    } catch (e) { toast("没有提交：" + e.message); return null; }
   };
   $("#go").onclick = () => submit();
   undo = async function (t) {
@@ -177,7 +232,7 @@
     let req; try { req = buildArgs(); } catch (e) { return toast(e.message); }
     const q = $("#quote"); q.classList.add("busy"); log("app", "核价：读取 Flow 页面上的报价（不提交、不扣点）");
     try {
-      const r = await post("/api/quote", req);
+      const r = await post("/api/quote", req.kind === "extend" ? { kind: "video", args: { ...req.args, mode: "extend" } } : req);
       if (r.credits == null) { toast("没读到报价：" + (r.error?.detail || "稍后再试")); log("app", "核价失败", "bad"); }
       else { st.quoted = r.credits; renderCost(); renderSumQ(); toast(`Flow 报价 ${r.credits} 点${r.source === "cache" ? "（10 分钟内的同款报价）" : ""}`); log("app", `核价结果 ${r.credits} 点`, "ok"); }
     } catch (e) { toast("核价接口不可用：" + e.message); }
@@ -287,13 +342,26 @@
     if (it.d) { pv.outerHTML = `<video id="pv" src="/api/media/${it.mediaId}/file" poster="${it.thumb || ""}" controls playsinline preload="metadata" style="width:100%;aspect-ratio:16/9;border-radius:11px;background:#000"></video>`; }
     else if (it.thumb) { pv.querySelector(".art").outerHTML = `<img class="art" src="/api/media/${it.mediaId}/file" alt="" style="width:100%;height:100%;object-fit:cover">`; }
     $("#wipe")?.parentElement?.previousElementSibling?.remove(); $("#wipe")?.parentElement?.remove();   // 首帧核对要等第二段后半实现
+    // 真实操作
+    const act = k => $(`#det .act[data-a="${k}"]`);
+    if (act("ext")) { act("ext").querySelector("span").textContent = "接着拍 3–10 秒，先核价"; act("ext").onclick = () => setExtend(it); }
+    if (act("up1080")) {
+      const extra = Math.max(0, (it.d || 0) - 10);
+      act("up1080").querySelector("span").textContent = extra ? `超出 10 秒的部分约 ${extra} 点` : "10 秒以内不扣积分";
+      act("up1080").onclick = async () => {
+        const t = await startJob({ kind: "upscale", args: { media_id: it.flowId, scale: "1080p" } }, `超分 1080p · ${it.t.slice(0, 10)}`, extra, `gflow video upscale ${it.flowId} --scale 1080p`);
+        if (t) t.upscale = { media_id: it.flowId, scale: "1080p", title: it.t.slice(0, 10) };
+      };
+    }
+    if (act("finder")) { act("finder").querySelector("span").textContent = it.path ? it.path.split("/").slice(-2).join("/") : "原文件"; act("finder").onclick = () => { navigator.clipboard?.writeText(it.path || ""); toast("文件路径已复制（打包成 Mac 应用后改为直接在访达中显示）"); }; }
+    if (act("first")) act("first").onclick = () => setWell("a", it, null, act("first"));
   };
   async function loadMedia(born) {
     try {
       const list = await call("/api/media?limit=200");
       const known = new Set(items.map(i => i.mediaId));
       items = list.filter(m => m.exists).reverse().map(m => ({
-        mediaId: m.id, seed: hashSeed(m.id), t: m.prompt_preview ? m.prompt_preview.slice(0, 16) : (m.kind === "video" ? "视频" : "图片"),
+        mediaId: m.id, flowId: m.media_id, seed: hashSeed(m.id), t: m.prompt_preview ? m.prompt_preview.slice(0, 16) : (m.kind === "video" ? "视频" : "图片"),
         d: m.kind === "video" ? Math.max(1, Math.round(m.duration_s || 4)) : 0, src: (m.command || "").startsWith("worker") ? "mcp" : "term", proj: "all",
         p: m.prompt_preview || "", model: m.model || "—", res: m.kind === "video" ? "" : "图片", c: null, created: m.created_at, path: m.path, thumb: `/api/media/${m.id}/thumb?w=480`, born: born && !known.has(m.id) }));
       renderWall();
@@ -301,8 +369,30 @@
     } catch (e) { if (e.status !== 404) toast("媒体库读不出来：" + e.message); }
   }
   // 首帧格子：记住拖进来的作品（带本地路径）
+  // 首帧 / 尾帧：图片直接用原文件；视频在本地抓帧（「末帧」「@0:03.2」或拖进来时取第 0 秒）
   const _setWell = setWell;
-  setWell = function (k, it, label, from) { _setWell(k, it, label, from); (k === "a" ? $("#wA") : $("#wB"))._it = it; };
+  setWell = async function (k, it, label, from) {
+    const well = k === "a" ? $("#wA") : $("#wB");
+    if (!it || !it.mediaId) { _setWell(k, it, label, from); well._it = it; return; }
+    let frame = { path: it.path, url: `/api/media/${it.mediaId}/file` };
+    if (it.d) {
+      const at = label === "末帧" ? "last" : (label && label.startsWith("@") ? String(parseFloat(label.slice(1).replace(/^0:0?/, ""))) : "0");
+      try { frame = await post(`/api/media/${it.mediaId}/frame?at=${encodeURIComponent(at)}`); log("app", `已在本地抓帧（${at === "last" ? "末帧" : at + " 秒"}），不花积分`, "ok"); }
+      catch (e) { return toast("抓帧失败：" + e.message); }
+    }
+    if (st.mode !== "i2v" && st.mode !== "r2v") setMode("i2v");
+    const framed = { ...it, path: frame.path };
+    well._it = framed;
+    _setWell(k, it, label, from);
+    // 设计稿的飞入动画约 0.65 秒后才把格子写好，要等它写完再换成抓到的帧，否则会被覆盖回原视频
+    const finalize = () => {
+      well._it = framed;
+      const art = well.querySelector(".art"); if (art) art.outerHTML = `<img class="art" src="${frame.url}" alt="" style="width:100%;height:100%;object-fit:cover">`;
+      if (k === "b") st.wB = framed;
+      renderMirror();
+    };
+    if (from && !reduce) setTimeout(finalize, 720); else finalize();
+  };
 
   // ---------- 开场 ----------
   $$(".grp").forEach(g => { if (g.querySelector(".nv[data-proj='p1']")) g.hidden = true; });   // 项目分组：第二段后半接入
