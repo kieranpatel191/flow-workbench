@@ -15,16 +15,19 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from studio.engine import Engine, EngineError
+from studio.media import MediaLibrary
 from studio.models import TERMINAL_STAGES, Event, TaskView
-from studio.policy import Policy
+from studio.policy import BudgetSettings, PaceSettings, PaceTier, Plan, Policy, Tier
 from studio.policy_store import PolicyStore
+from studio.quote import Quoter
 from studio.watch import GflowDbReader, Watcher
 
 UNDO_WINDOW_S = 3.0
@@ -106,17 +109,136 @@ class GenerateIn(BaseModel):
     credits_est: int | None = Field(default=None, description="预估或已核价的点数；未知填 null")
 
 
+class QuoteIn(BaseModel):
+    kind: Literal["video", "image"] = "video"
+    args: dict[str, Any] = Field(default_factory=dict, description="MCP 风格的核价参数")
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _parse_pace_settings(raw: dict[str, Any]) -> PaceSettings:
+    defaults = PaceSettings()
+    allowed = {"tier", "tiers", "cooldown_min", "cooldown_mode", "double_on_repeat"}
+    unknown = set(raw) - allowed
+    if unknown:
+        raise ValueError(f"未知的节奏设置项：{', '.join(sorted(unknown))}")
+
+    tier = raw.get("tier", defaults.tier)
+    if not isinstance(tier, str):
+        raise ValueError("档位 tier 必须是字符串")
+
+    raw_tiers = raw.get("tiers")
+    if raw_tiers is None:
+        tiers = defaults.tiers
+    else:
+        if not isinstance(raw_tiers, dict) or not raw_tiers:
+            raise ValueError("档位表 tiers 必须是非空对象")
+        tiers = {}
+        tier_fields = {"name", "min_gap_s", "max_per_10min"}
+        for key, item in raw_tiers.items():
+            if not isinstance(key, str) or not isinstance(item, dict):
+                raise ValueError("档位配置格式不对")
+            extra = set(item) - tier_fields
+            missing = tier_fields - set(item)
+            if extra or missing:
+                raise ValueError(f"档位「{key}」缺少或包含多余字段")
+            name, min_gap_s, max_per_10min = item["name"], item["min_gap_s"], item["max_per_10min"]
+            if not isinstance(name, str) or not _is_int(min_gap_s) or not _is_int(max_per_10min):
+                raise ValueError(f"档位「{key}」参数类型不对")
+            tiers[key] = PaceTier(name=name, min_gap_s=min_gap_s, max_per_10min=max_per_10min)
+
+    cooldown_min = raw.get("cooldown_min", defaults.cooldown_min)
+    if not _is_int(cooldown_min):
+        raise ValueError("冷却时长 cooldown_min 必须是整数")
+
+    cooldown_mode = raw.get("cooldown_mode", defaults.cooldown_mode)
+    if cooldown_mode not in ("queue", "downgrade"):
+        raise ValueError(f"未知的冷却方式：{cooldown_mode}")
+
+    double_on_repeat = raw.get("double_on_repeat", defaults.double_on_repeat)
+    if not isinstance(double_on_repeat, bool):
+        raise ValueError("重复拒绝加倍冷却开关必须是布尔值")
+
+    return PaceSettings(
+        tier=cast(Tier, tier),
+        tiers=tiers,
+        cooldown_min=cooldown_min,
+        cooldown_mode=cooldown_mode,
+        double_on_repeat=double_on_repeat,
+    )
+
+
+def _parse_budget_settings(raw: dict[str, Any]) -> BudgetSettings:
+    defaults = BudgetSettings()
+    allowed = {
+        "plan",
+        "daily_cap",
+        "over_daily",
+        "approve_over",
+        "apply_to_app",
+        "warn_terminal",
+        "monthly_cap",
+        "agent_spend_allowed",
+    }
+    unknown = set(raw) - allowed
+    if unknown:
+        raise ValueError(f"未知的预算设置项：{', '.join(sorted(unknown))}")
+
+    plan = raw.get("plan", defaults.plan)
+    if not isinstance(plan, str):
+        raise ValueError("会员档位 plan 必须是字符串")
+
+    daily_cap = raw.get("daily_cap", defaults.daily_cap)
+    approve_over = raw.get("approve_over", defaults.approve_over)
+    monthly_cap = raw.get("monthly_cap", defaults.monthly_cap)
+    for label, val in (("每日上限", daily_cap), ("批准门槛", approve_over), ("每月预算", monthly_cap)):
+        if not _is_int(val):
+            raise ValueError(f"{label}必须是整数")
+
+    over_daily = raw.get("over_daily", defaults.over_daily)
+    if over_daily not in ("approve", "block"):
+        raise ValueError(f"未知的超出每日上限处理方式：{over_daily}")
+
+    apply_to_app = raw.get("apply_to_app", defaults.apply_to_app)
+    warn_terminal = raw.get("warn_terminal", defaults.warn_terminal)
+    agent_spend_allowed = raw.get("agent_spend_allowed", defaults.agent_spend_allowed)
+    for label, val in (
+        ("工作台同样需批准", apply_to_app),
+        ("终端提醒", warn_terminal),
+        ("允许 Agent 花积分", agent_spend_allowed),
+    ):
+        if not isinstance(val, bool):
+            raise ValueError(f"{label}必须是布尔值")
+
+    return BudgetSettings(
+        plan=cast(Plan, plan),
+        daily_cap=daily_cap,
+        over_daily=over_daily,
+        approve_over=approve_over,
+        apply_to_app=apply_to_app,
+        warn_terminal=warn_terminal,
+        monthly_cap=monthly_cap,
+        agent_spend_allowed=agent_spend_allowed,
+    )
+
+
 class Studio:
     """把引擎、策略、监视器装在一起。测试里可以替换其中任何一个。"""
 
     def __init__(self, *, engine: Engine | None = None, policy: Policy | None = None,
-                 reader: GflowDbReader | None = None, start_engine: bool = True) -> None:
+                 reader: GflowDbReader | None = None, media: MediaLibrary | None = None,
+                 quoter: Quoter | None = None, start_engine: bool = True) -> None:
         self.hub = Hub()
         self.engine = engine or Engine()
         self.policy = policy or Policy(PolicyStore(studio_home() / "studio.db"))
         self.jobs: dict[str, Job] = {}
         self.reader = reader or GflowDbReader(gflow_db_path(), app_task_ids=self._app_task_ids)
         self.watcher = Watcher(self.reader)
+        thumbs_dir = Path(os.environ.get("FLOW_STUDIO_HOME", Path.home() / "Library/Application Support/flow-studio")) / "thumbs"
+        self.media = media or MediaLibrary(gflow_db_path(), thumbs_dir)
+        self.quoter = quoter or Quoter()
         self.start_engine = start_engine
         self._bg: set[asyncio.Task[Any]] = set()
         self._settled_tasks: set[str] = set()
@@ -147,6 +269,9 @@ class Studio:
             t.cancel()
         await self.engine.stop()
         self.reader.close()
+        close_media = getattr(self.media, "close", None)
+        if callable(close_media):
+            close_media()
 
     async def _pump_watch(self) -> None:
         async for ev in self.watcher.events():
@@ -290,6 +415,17 @@ def create_app(studio: Studio | None = None) -> FastAPI:
     app = FastAPI(title="Flow 工作台", lifespan=lifespan)
     app.state.studio = s
 
+    # 界面：仓库里的 app/ 目录（可用 FLOW_STUDIO_APP_DIR 改）。打开 http://127.0.0.1:8780/ 就是工作台
+    app_dir = Path(os.environ.get("FLOW_STUDIO_APP_DIR", Path(__file__).resolve().parents[3] / "app"))
+    if (app_dir / "index.html").exists():
+        from fastapi.staticfiles import StaticFiles
+
+        app.mount("/app", StaticFiles(directory=app_dir), name="app")
+
+        @app.get("/", include_in_schema=False)
+        async def index() -> FileResponse:
+            return FileResponse(app_dir / "index.html", headers={"Cache-Control": "no-store"})
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         return {"ok": True, "engine": s.engine.running}
@@ -333,5 +469,79 @@ def create_app(studio: Studio | None = None) -> FastAPI:
         s.policy.end_cooldown()
         s.emit("pace.cooldown", active=False)
         return {"ok": True}
+
+    def _settings_payload() -> dict[str, Any]:
+        return {
+            "pace": dataclasses.asdict(s.policy.pace()),
+            "budget": dataclasses.asdict(s.policy.budget()),
+            "suggestion": s.policy.suggestion(),
+        }
+
+    @app.get("/api/settings")
+    async def get_settings() -> dict[str, Any]:
+        return _settings_payload()
+
+    @app.put("/api/settings/pace")
+    async def put_settings_pace(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            s.policy.set_pace(_parse_pace_settings(body))
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        s.emit("engine.status", settings_changed=True)
+        return _settings_payload()
+
+    @app.put("/api/settings/budget")
+    async def put_settings_budget(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            s.policy.set_budget(_parse_budget_settings(body))
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        s.emit("engine.status", settings_changed=True)
+        return _settings_payload()
+
+    @app.post("/api/settings/plan")
+    async def post_settings_plan(body: dict[str, Any]) -> dict[str, Any]:
+        plan = body.get("plan")
+        if not isinstance(plan, str):
+            raise HTTPException(422, "请提供会员档位 plan")
+        try:
+            s.policy.set_plan(cast(Plan, plan))
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        s.emit("engine.status", settings_changed=True)
+        return _settings_payload()
+
+    @app.post("/api/quote")
+    async def quote(body: QuoteIn) -> dict[str, Any]:
+        return await s.quoter.quote(body.kind, body.args)
+
+    @app.get("/api/credits")
+    async def credits(refresh: bool = False) -> dict[str, Any]:
+        return await s.quoter.balance(refresh=refresh)
+
+    @app.get("/api/media")
+    async def media_list(limit: str | None = None, kind: str | None = None) -> list[dict[str, Any]]:
+        if limit is None or limit == "":
+            parsed_limit = 200
+        else:
+            try:
+                parsed_limit = int(limit)
+            except ValueError:
+                raise HTTPException(422, "limit 必须是整数") from None
+        return s.media.list(limit=parsed_limit, kind=kind)
+
+    @app.get("/api/media/{asset_id}/file")
+    async def media_file(asset_id: str) -> FileResponse:
+        path = s.media.file_path(asset_id)
+        if path is None:
+            raise HTTPException(404, "找不到这个作品的本地文件")
+        return FileResponse(path)
+
+    @app.get("/api/media/{asset_id}/thumb")
+    async def media_thumb(asset_id: str, w: int = 480) -> FileResponse:
+        path = await s.media.thumb(asset_id, width=w)
+        if path is None:
+            raise HTTPException(404, "无法生成缩略图")
+        return FileResponse(path, media_type="image/jpeg")
 
     return app
