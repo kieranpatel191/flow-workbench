@@ -117,7 +117,8 @@ class ColabUpscaler:
                 args.append("--fake")
             code = ("import subprocess, sys\n"
                     f"r = subprocess.run([sys.executable, *{args!r}], capture_output=True, text=True)\n"
-                    "print(r.stdout)\nprint(r.stderr[-2000:], file=sys.stderr)\n"
+                    # 报错也打到标准输出：colab exec 只把标准输出交回来，出错时工作台才看得到原因
+                    "print(r.stdout)\nprint('REMOTE_STDERR', r.stderr[-1500:])\n"
                     "if r.returncode: raise SystemExit(r.returncode)\n")
             with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
                 f.write(code)

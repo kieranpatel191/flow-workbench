@@ -42,24 +42,44 @@ def probe(path: str) -> dict:
             "duration": float(d["format"].get("duration", 0))}
 
 
-def ensure_realesrgan(model: str) -> str:
-    try:
-        import realesrgan  # noqa: F401
-    except ImportError:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "realesrgan"], check=True)
-    # basicsr 旧代码引用了新版 torchvision 已删除的 functional_tensor，就地改成 functional
-    import importlib.util
-    spec = importlib.util.find_spec("basicsr")
-    if spec and spec.origin:
-        deg = os.path.join(os.path.dirname(spec.origin), "data", "degradations.py")
-        if os.path.exists(deg):
-            src = open(deg, encoding="utf-8").read()
-            if "functional_tensor" in src:
-                open(deg, "w", encoding="utf-8").write(src.replace("torchvision.transforms.functional_tensor", "torchvision.transforms.functional"))
+def fetch_weights(model: str) -> str:
     path = f"/content/{model}.pth" if os.path.isdir("/content") else os.path.abspath(f"{model}.pth")
     if not os.path.exists(path):
         urllib.request.urlretrieve(WEIGHTS[model], path)
     return path
+
+
+def build_model(model: str, device):
+    """Real-ESRGAN 的 SRVGGNetCompact，直接用 PyTorch 写出来，不依赖 realesrgan / basicsr（它们在新版 Python 上装不上）。"""
+    import torch
+    from torch import nn
+    from torch.nn import functional as F
+
+    class SRVGGNetCompact(nn.Module):
+        def __init__(self, num_conv: int, num_feat: int = 64, upscale: int = 4) -> None:
+            super().__init__()
+            self.upscale = upscale
+            layers = [nn.Conv2d(3, num_feat, 3, 1, 1), nn.PReLU(num_parameters=num_feat)]
+            for _ in range(num_conv):
+                layers += [nn.Conv2d(num_feat, num_feat, 3, 1, 1), nn.PReLU(num_parameters=num_feat)]
+            layers.append(nn.Conv2d(num_feat, 3 * upscale * upscale, 3, 1, 1))
+            self.body = nn.ModuleList(layers)
+            self.upsampler = nn.PixelShuffle(upscale)
+
+        def forward(self, x):
+            out = x
+            for layer in self.body:
+                out = layer(out)
+            return self.upsampler(out) + F.interpolate(x, scale_factor=self.upscale, mode="nearest")
+
+    net = SRVGGNetCompact(num_conv=32 if model == "realesr-general-x4v3" else 16)
+    sd = torch.load(fetch_weights(model), map_location="cpu")
+    sd = sd.get("params_ema") or sd.get("params") or sd
+    net.load_state_dict(sd, strict=True)
+    net.eval().to(device)
+    if device.type == "cuda":
+        net.half()
+    return net
 
 
 def main() -> int:
@@ -86,23 +106,26 @@ def main() -> int:
         print("PROGRESS 1/1", flush=True)
     else:
         import cv2
+        import numpy as np
         import torch
-        from basicsr.archs.srvgg_arch import SRVGGNetCompact
-        from realesrgan import RealESRGANer
 
-        weights = ensure_realesrgan(a.model)
-        num_conv = 32 if a.model == "realesr-general-x4v3" else 16
-        net = SRVGGNetCompact(num_in_ch=3, num_out_ch=3, num_feat=64, num_conv=num_conv, upscale=4, act_type="prelu")
-        up = RealESRGANer(scale=4, model_path=weights, model=net, tile=0, pre_pad=0, half=torch.cuda.is_available())
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        net = build_model(a.model, device)
+        dtype = torch.float16 if device.type == "cuda" else torch.float32
         sh("ffmpeg", "-v", "error", "-y", "-i", a.src, "-fps_mode", "passthrough", os.path.join(work, "in", "%06d.png"))
         frames = sorted(glob.glob(os.path.join(work, "in", "*.png")))
-        scale = target_h / info["height"]
-        for i, f in enumerate(frames, 1):
-            img = cv2.imread(f, cv2.IMREAD_COLOR)
-            out, _ = up.enhance(img, outscale=scale)
-            cv2.imwrite(os.path.join(work, "out", os.path.basename(f)), out)
-            if i % 12 == 0 or i == len(frames):
-                print(f"PROGRESS {i}/{len(frames)}", flush=True)
+        with torch.inference_mode():
+            for i, f in enumerate(frames, 1):
+                bgr = cv2.imread(f, cv2.IMREAD_COLOR)
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+                x = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).to(device=device, dtype=dtype)
+                y = net(x).clamp_(0, 1).squeeze(0).permute(1, 2, 0).float().cpu().numpy()
+                y = (y * 255.0).round().astype(np.uint8)
+                # 模型固定放大 4 倍，再用 INTER_AREA 缩到目标尺寸（缩小时最不糊）
+                y = cv2.resize(y, (target_w, target_h), interpolation=cv2.INTER_AREA)
+                cv2.imwrite(os.path.join(work, "out", os.path.basename(f)), cv2.cvtColor(y, cv2.COLOR_RGB2BGR))
+                if i % 12 == 0 or i == len(frames):
+                    print(f"PROGRESS {i}/{len(frames)}", flush=True)
         sh("ffmpeg", "-v", "error", "-y", "-framerate", f"{info['fps']}", "-i", os.path.join(work, "out", "%06d.png"),
            "-i", a.src, "-map", "0:v", *(["-map", "1:a", "-c:a", "copy"] if info["has_audio"] else []),
            "-vf", f"scale={target_w}:{target_h}:flags=lanczos", "-c:v", "libx264", "-crf", "17", "-preset", "medium",
