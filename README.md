@@ -7,14 +7,16 @@
 **让 Google Flow 生成视频这件事，在命令行里默默跑，在界面上看得清清楚楚。**
 
 一个本机运行的 Google Flow 生成工作台：引擎是开源的 [gflow-cli](https://github.com/ffroliva/gflow-cli)，
-命令行、AI Agent、桌面界面三个入口，同一个实时任务流。
+命令行、AI Agent、桌面界面三个入口，同一个实时任务流；内置导演助手，用你已登录的 Claude Code / Antigravity / Codex 写提示词、拆分镜、看片点评。
 
+[![CI](https://github.com/kieranpatel191/flow-workbench/actions/workflows/ci.yml/badge.svg)](https://github.com/kieranpatel191/flow-workbench/actions/workflows/ci.yml)
 ![macOS](https://img.shields.io/badge/macOS-13%2B-000?logo=apple&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white)
 ![gflow-cli](https://img.shields.io/badge/gflow--cli-0.109.0-6a5cf6)
 ![MCP](https://img.shields.io/badge/MCP-ready-8e44ad)
-![tests](https://img.shields.io/badge/tests-124%20passed-2ea44f)
+![tests](https://img.shields.io/badge/tests-140%20passed-2ea44f)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 <img src="docs/images/workbench-light.png" alt="Flow 工作台主界面" width="100%">
@@ -34,6 +36,7 @@ Flow 工作台不改 gflow-cli 一行代码，只读它的数据库、调用它�
 | **命令行 `gflow`** | 你自己、脚本、定时任务 | **最高**：直接驱动 Flow，只受 `--max-credits` 约束 | ✅ 实时出现在任务流里 |
 | **桌面应用 / 浏览器** | 想看、想点、想对比的时候 | 按你的设置走：3 秒撤回、每日上限、节奏控制 | ✅ 就是它 |
 | **AI Agent（MCP）** | Claude Code、Cursor、Antigravity 等 | 二选一：带护栏的 `studio mcp`，或不设限的 `gflow mcp run` | ✅ 实时出现在任务流里 |
+| **导演助手（应用里）** | 想先把想法聊清楚再拍 | 默认只出主意；打开「动手」后走 `studio mcp` 的护栏 | ✅ 卡片上直接跟进度 |
 
 > 简单说：**命令行负责干活，应用负责看和管。** 你在终端里跑的任何 `gflow` 命令，几秒内就会出现在应用的「实时活动」里，从排队到出片一步不落。
 
@@ -66,6 +69,37 @@ Flow 工作台不改 gflow-cli 一行代码，只读它的数据库、调用它�
 - **角色**：用一张图建角色（不扣点），提示词里写 `@名字` 自动改用参考图生视频。
 - **今日额度提醒**：用到八成变橙，并告诉你改 360p 还能出几次。
 - **Mac 应用**：完成、失败、需要批准都会发系统通知，Dock 图标显示待看数量；关窗只隐藏，后台任务照跑。
+
+## 导演助手：在工作台里和 AI 聊着拍
+
+右栏的「✦ 助手」直接调用你这台电脑上**已经登录**的智能体（Claude Code、Antigravity、Codex……，走 ACP 协议或命令行），不用再填 API 密钥；也可以改用 DeepSeek、Gemini、OpenAI、硅基流动、通义、本地 Ollama 等模型 API。
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/assistant-review.png" alt="看片点评"><br><b>看片点评</b><br>选一条成片点「让助手看片」，自动抽开头、中间、结尾 3 帧交给能看图的智能体：哪里好、哪里要改，最后给一张改进后的卡片。</td>
+<td width="50%"><img src="docs/images/assistant-storyboard.png" alt="一句话拆分镜"><br><b>一句话拆分镜</b><br>讲个小故事，拆成能接上的几镜；每镜之间标明「接上一镜末帧」还是「硬切」，一键放进分镜时间轴。</td>
+</tr>
+<tr>
+<td><img src="docs/images/assistant-tools.png" alt="让助手动手"><br><b>让助手动手</b><br>打开扳手开关，助手能自己看额度、核价、生成、抓帧；花积分照样受每日上限约束，超过门槛要你按住批准。</td>
+<td><img src="docs/images/assistant-polish.png" alt="⌘J 润色"><br><b>⌘J 润色</b><br>在创作区写一句中文，按 ⌘J（Windows 是 Ctrl+J），助手改写成能让 Flow 稳定出好效果的英文提示词，一键替换原文。</td>
+</tr>
+</table>
+
+回答里的每张**提示词卡片**都能：填入创作区、零扣点核价、直接生成（卡片上实时显示排队 → 生成中 → 完成）、加入分镜。还能「写下一镜」（自动把上一镜末帧放进首帧）、「用这张图写一镜」、把图片或视频直接拖进对话框。
+
+| 智能体 | 接入方式 | 能看图 | 能动手 |
+|---|---|---|---|
+| Antigravity（`agy`） | ACP（JSON-RPC over stdio） | ✅ | ✅ |
+| Claude Code（`claude`） | 非交互流式管道，只读项目级设置（不混入你全局的 hooks） | ✅ | ✅ |
+| Codex（`codex`） | `codex exec --json`，原生 `--image` | ✅ | ✅ |
+| Gemini CLI、Kimi、Qwen Code、OpenCode、Cursor Agent、Trae、DeepSeek Harness | ACP 或非交互管道 | 部分 | — |
+| 模型 API | OpenAI 兼容 `/chat/completions` 流式接口 | 视模型而定 | — |
+
+<img src="docs/images/settings-ai.png" alt="AI 助手设置" width="100%">
+
+在「⚙ 设置 → AI 助手」里能看到这台电脑上装了哪些智能体、点「测试」确认能用、选默认的和模型、调思考强度、填模型 API。密钥只存在本机（权限 0600），对话记录也在本机。
+
+> ACP 网关的设计（智能体清单、免终端 PATH 探测、权限自动应答、各家 CLI 的调用参数）移植自作者本人的 sdown 项目（以 MIT 许可证用于本仓库）。
 
 ## 架构
 
@@ -104,11 +138,24 @@ flowchart LR
 
 ### 需要
 
-- macOS 13 以上，Google Chrome（gflow 用它驱动 Flow 页面）
+- macOS 13 以上，或 Windows 10 / 11（x64）；Google Chrome（gflow 用它驱动 Flow 页面）
 - [uv](https://docs.astral.sh/uv/)（会自动装好 Python 3.12）
-- [ffmpeg](https://ffmpeg.org/)（抓帧、缩略图）：`brew install ffmpeg`
+- [ffmpeg](https://ffmpeg.org/)（抓帧、缩略图）
 - 一个开通了 Google Flow 的账号
-- 只有自己打包 Mac 应用时才需要 Rust 与 Node.js
+- 想用导演助手：装好并登录任意一个智能体（Claude Code、Antigravity、Codex……），或准备一个模型 API 密钥
+- 只有自己打包桌面应用时才需要 Rust 与 Node.js
+
+macOS：
+
+```bash
+brew install uv ffmpeg
+```
+
+Windows（PowerShell）：
+
+```powershell
+winget install astral-sh.uv Gyan.FFmpeg Git.Git
+```
 
 ### 安装与登录
 
@@ -121,15 +168,11 @@ uv run gflow auth login --browser chrome   # 只需一次：弹出 Chrome，登�
 
 ### 打开工作台
 
-**方式一：Mac 应用（推荐）**
+**方式一：桌面应用（推荐）**
 
-```bash
-cd desktop
-npx @tauri-apps/cli@2 build --bundles app
-open "src-tauri/target/release/bundle/macos/Flow 工作台.app"
-```
+从 [Releases](https://github.com/kieranpatel191/flow-workbench/releases) 下载：Windows 用 `.exe` 安装包，Mac 用 `.dmg`。第一次打开如果找不到后端，启动页会请你选一下刚才克隆的 `flow-workbench` 文件夹，之后就记住了。
 
-应用会自己拉起后端和 gflow 引擎，⌘Q 退出时一起关掉。可以把它拖进「应用程序」。
+应用会自己拉起后端和 gflow 引擎，退出时一起关掉（Mac 上关窗口只是藏到 Dock，⌘Q 才退出）。也可以自己打包，见下文「打包桌面应用」。
 
 **方式二：浏览器**
 
@@ -284,17 +327,20 @@ Agent 拿到 gflow 的全部工具，花钱不经过工作台，但它发起的�
 | `POST /api/media/{id}/trash` · `/restore` | 收进 Flow 废纸篓 · 恢复（不扣点） |
 | `POST /api/uploads?name=` | 上传本地图片或视频（视频可顺手抓帧） |
 
-## 打包 Mac 应用
+## 打包桌面应用
 
 ```bash
 cd desktop
-npx @tauri-apps/cli@2 build --bundles app
+npx @tauri-apps/cli@2 build --bundles app,dmg     # macOS
+npx @tauri-apps/cli@2 build --bundles nsis        # Windows
 ```
 
-- 应用使用仓库里 `backend/.venv` 的后端：上游升级只需在 `backend` 里 `uv sync`，不用重新打包。仓库挪了位置就重新打包，或设环境变量 `FLOW_STUDIO_BACKEND` 指向 `studio`。
-- 后端通过交互式 zsh 启动，能读到 `~/.zshrc` 里的代理设置；日志在 `~/Library/Logs/FlowStudio/backend.log`。
+每次推送到 `main`，[GitHub Actions](.github/workflows/ci.yml) 会在 Windows / macOS / Linux 上跑后端测试，并在 GitHub 的 Windows x64 云电脑和 macOS 上打出安装包；推送 `v*` 标签时安装包自动发到 Releases。
+
+- 应用使用仓库里 `backend/.venv` 的后端：上游升级只需在 `backend` 里 `uv sync`，不用重新打包。找后端的顺序：环境变量 `FLOW_STUDIO_BACKEND` → 你在启动页选过的文件夹 → 打包时的仓库位置 → 用户目录下常见位置（`development/`、`Documents/`、`Desktop/` 里的 `flow-workbench`）。
+- macOS 上后端通过交互式 zsh 启动，能读到 `~/.zshrc` 里的代理设置；日志在 `~/Library/Logs/FlowStudio/backend.log`。Windows 上直接启动、不弹命令行窗口，日志在 `%LOCALAPPDATA%\FlowStudio\Logs\backend.log`。
 - 8780 端口上已经有后端（比如开发时手动起的）就直接复用，退出时不会关掉它。
-- 应用没有签名公证；第一次打开被拦的话，在「系统设置 → 隐私与安全性」里点「仍要打开」。
+- 应用没有签名公证：Mac 第一次打开被拦的话，在「系统设置 → 隐私与安全性」里点「仍要打开」；Windows 弹出 SmartScreen 时点「更多信息 → 仍要运行」。
 
 ## 项目结构
 
@@ -305,9 +351,10 @@ backend/    Python 包 studio
   policy.py     节奏、预算、批准
   api.py        HTTP + SSE 接口（只接受本机来源）
   agent_mcp.py  给 Agent 的 studio mcp
+  ai/           导演助手：智能体探测与驱动（ACP / CLI / API）、会话、提示词卡片格式
   cli.py        studio serve / watch / mcp
-app/        界面：index.html（交互）+ live.js（接真实数据）；地址加 ?demo 看演示数据
-desktop/    Mac 外壳（Tauri v2）：拉起后端、系统通知、Dock 角标、中文菜单
+app/        界面：index.html（交互）+ live.js（接真实数据）+ assistant.js（导演助手）；地址加 ?demo 看演示数据
+desktop/    桌面外壳（Tauri v2，macOS / Windows）：拉起后端、系统通知、角标、中文菜单
 docs/       规格与截图
 tasks/      开发记录：待办、经验教训
 ```
@@ -315,7 +362,7 @@ tasks/      开发记录：待办、经验教训
 ## 测试
 
 ```bash
-cd backend && uv run pytest -q        # 124 项，不联网、不扣点
+cd backend && uv run pytest -q        # 140 项，不联网、不扣点；智能体用假脚本模拟
 ```
 
 ## 已知限制
