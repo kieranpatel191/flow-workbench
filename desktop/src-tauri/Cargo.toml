@@ -1,0 +1,23 @@
+[package]
+name = "flow-studio"
+version = "0.1.0"
+description = "Flow 工作台：gflow-cli 的 Mac 外壳"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["macos-private-api"] }
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-dialog = "2"
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
+url = "2"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

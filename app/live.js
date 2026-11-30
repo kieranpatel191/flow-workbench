@@ -400,7 +400,11 @@
     }
     if (act("ext")) { act("ext").querySelector("span").textContent = "接着拍 3–10 秒，先核价"; act("ext").onclick = () => setExtend(it); }
     act("up1080")?.remove();   // 不做超分：需要 720p 就直接生成 720p
-    if (act("finder")) { act("finder").querySelector("span").textContent = it.path ? it.path.split("/").slice(-2).join("/") : "原文件"; act("finder").onclick = () => { navigator.clipboard?.writeText(it.path || ""); toast("文件路径已复制（打包成 Mac 应用后改为直接在访达中显示）"); }; }
+    if (act("finder")) { act("finder").querySelector("span").textContent = it.path ? it.path.split("/").slice(-2).join("/") : "原文件"; act("finder").onclick = () => {
+      if (!it.path) return toast("这条在本机没有文件");
+      if (document.documentElement.classList.contains("in-app")) { location.href = "flowstudio://reveal?path=" + encodeURIComponent(it.path); return; }   // Mac 应用：直接在访达里选中
+      navigator.clipboard?.writeText(it.path); toast("文件路径已复制（在 Mac 应用里会直接在访达中显示）");
+    }; }
     if (act("first")) act("first").onclick = () => setWell("a", it, null, act("first"));
   };
   async function loadMedia(born) {
@@ -658,6 +662,9 @@
   let projects = [];
   async function loadProjects() {
     try { projects = await call("/api/projects"); } catch (e) { projects = []; }
+    // 重名的项目（gflow 默认都叫 gflow-cli video）后面加上编号末四位，免得分不清
+    const seen = {}; projects.forEach(p => { seen[p.title] = (seen[p.title] || 0) + 1; });
+    projects.forEach(p => { if (seen[p.title] > 1) p.title = `${p.title} · ${p.id.slice(-4)}`; });
     const grp = $$(".grp").find(g => g.querySelector(".grp-h")?.textContent.trim().startsWith("项目"));
     if (!grp) return;
     const box = grp.querySelector(".grp-b > div");

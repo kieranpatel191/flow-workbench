@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "workbench",
+  "description": "工作台页面（本机后端提供）只拿到拖动窗口、双击放大这两项原生能力；通知、角标由原生端自己做，不开放给页面。",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:8780/*", "http://127.0.0.1:8780"]
+  },
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize"
+  ]
+}

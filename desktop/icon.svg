@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5b8cff"/>
+      <stop offset="0.55" stop-color="#6a5cf6"/>
+      <stop offset="1" stop-color="#3a1f9e"/>
+    </linearGradient>
+    <linearGradient id="gl" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".28"/>
+      <stop offset=".5" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#9ff3ff"/>
+      <stop offset="1" stop-color="#ffd6f5"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#gl)"/>
+  <!-- 画框 -->
+  <rect x="262" y="318" width="500" height="320" rx="56" fill="none" stroke="#fff" stroke-width="34" stroke-opacity=".95"/>
+  <!-- 播放 -->
+  <path d="M470 408 L590 478 L470 548 Z" fill="#fff" stroke="#fff" stroke-width="22" stroke-linejoin="round"/>
+  <!-- 流动的线：Flow -->
+  <path d="M240 744 C 360 680, 450 800, 560 744 S 740 690, 790 728" fill="none" stroke="url(#wave)" stroke-width="30" stroke-linecap="round"/>
+</svg>

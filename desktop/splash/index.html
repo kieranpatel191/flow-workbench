@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flow 工作台</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f5f5f7; --ink:#1d1d1f; --ink2:#6e6e73; --bad:#d70015; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#1c1c1e; --ink:#f5f5f7; --ink2:#a1a1a6; --bad:#ff6961; } }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--ink); font: 13px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+         display: grid; place-items: center; -webkit-user-select: none; user-select: none; }
+  .box { text-align: center; display: grid; gap: 14px; justify-items: center; padding: 0 24px; }
+  img { width: 96px; height: 96px; animation: breathe 2.4s ease-in-out infinite; }
+  @keyframes breathe { 50% { transform: scale(1.04); filter: brightness(1.06); } }
+  @media (prefers-reduced-motion: reduce) { img { animation: none; } }
+  b { font-size: 15px; font-weight: 600; }
+  span { color: var(--ink2); }
+  .err b { color: var(--bad); }
+  code { font: 12px ui-monospace, Menlo, monospace; background: rgba(127,127,127,.14); padding: 2px 6px; border-radius: 6px; -webkit-user-select: text; user-select: text; }
+</style>
+</head>
+<body>
+  <div class="box" id="box">
+    <img src="icon.png" alt="">
+    <b id="t">正在启动工作台…</b>
+    <span id="s">启动 gflow 引擎，通常几秒钟</span>
+  </div>
+<script>
+  // 原生端在后端起不来时调用
+  window.showError = function (title, detail) {
+    document.getElementById("box").classList.add("err");
+    document.getElementById("t").textContent = title;
+    const s = document.getElementById("s"); s.textContent = "";
+    detail.split("\n").forEach((line, i) => { if (i) s.append(document.createElement("br")); const c = line.startsWith("~/") || line.startsWith("/"); const el = document.createElement(c ? "code" : "span"); el.textContent = line; s.append(el); });
+  };
+</script>
+</body>
+</html>
