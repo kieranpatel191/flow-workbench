@@ -175,3 +175,12 @@ async def test_dispatched_event_carries_task_id(studio):
         seen.append(q.get_nowait())
     ev = next(e for e in seen if e.type == "job.dispatched")
     assert ev.task_id == job.id and ev.data["task_id"] == job.task_id
+
+
+async def test_failure_marked_not_charged_is_not_recorded(studio):
+    """gflow 在失败记录里写明 charged=no（如 Flow 拒收上传）时，不记账，即使检查点说可能扣过。"""
+    a = studio.submit(GenerateIn(args={"prompt": "a"}, credits_est=4))
+    await _settle(studio, a.id, {"dispatched"})
+    studio.on_task_event(_ev("task.stage", a.task_id, stage="failed", may_have_spent=True,
+                             error={"type": "https://gflow-cli.dev/errors/media-upload-rejected", "detail": "x", "charged": "no"}))
+    assert studio.policy.today_spent() == 0

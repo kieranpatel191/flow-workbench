@@ -315,7 +315,8 @@ class Studio:
         if not job or job.spent_recorded or not job.credits_est:
             return
         # 完成的记账；失败或结果不明但「可能已扣点」的也按预估记账（宁多记，不漏记）
-        if stage == "done" or (stage in ("failed", "unknown") and task.get("may_have_spent") is not False):
+        charged_no = (task.get("error") or {}).get("charged") == "no"   # gflow 明确说没扣点（如上传被拒）
+        if stage == "done" or (stage in ("failed", "unknown") and task.get("may_have_spent") is not False and not charged_no):
             self.policy.record_spend("app", ev.task_id, job.credits_est)
         job.spent_recorded = True  # 已结算：不再算在途
 

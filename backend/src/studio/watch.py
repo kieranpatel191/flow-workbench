@@ -132,7 +132,10 @@ def _extract_queue_error(raw_error_json: Any) -> dict[str, Any] | None:
         detail_str = _scrub_sensitive(str(raw_detail)).strip()
         if detail_str:
             detail = detail_str[:ERROR_DETAIL_MAX_CHARS]
-    return {"type": err_type, "detail": detail}
+    out: dict[str, Any] = {"type": err_type, "detail": detail}
+    if isinstance(parsed.get("charged"), str):
+        out["charged"] = parsed["charged"]   # gflow 自己判断的「扣没扣点」：no / yes / maybe
+    return out
 
 
 def _extract_operation_error(error_type: Any, error_detail: Any) -> dict[str, Any] | None:

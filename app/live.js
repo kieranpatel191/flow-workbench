@@ -39,6 +39,7 @@
   const _paint = paint;
   paint = function (t) {
     if (!t.live) return _paint(t);
+    if (t.onTick) t.onTick();   // 分镜靠它更新镜头卡片的进度条
     const el = $(`#feed [data-id="${t.id}"]`); if (!el) return;
     const ci = t.end ? null : t.pending ? null : (STAGE_I[t.stage] ?? 0);
     const reached = t.reached ?? 0;
@@ -261,7 +262,9 @@
     on("spend.approval", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; askLive(t, ev.data.reasons, ev.data.credits); });
     on("job.rejected", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; t.end = "rejected"; t.failAt = 0; t.approval = false; t.notes.push({ at: 0, c: "bad", k: "rejected", text: (ev.data.reasons || []).join("；") + "。没有扣点。" }); paint(t); feedSummary(); log("app", `#${ev.task_id.slice(0, 6)} 没有提交：${(ev.data.reasons || []).join("；")}`, "bad"); });
     on("job.error", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.pending = false; t.end = "failed"; t.failAt = 0; t.notes.push({ at: 0, c: "bad", k: "failed", text: "交给 gflow 时出错：" + String(ev.data.error).slice(0, 160) }); paint(t); log("app", "交给 gflow 时出错", "bad"); });
-    on("job.dispatched", ev => { const t = byJob.get(ev.task_id); if (!t) return; t.taskId = ev.data.task_id; t.waiting = 0; t.waitNote = null; byTask.set(ev.data.task_id, t); setStage(t, "queued"); log("app", `#${ev.task_id.slice(0, 6)} 已交给 gflow`); });
+    on("job.dispatched", ev => { const t = byJob.get(ev.task_id); if (!t) return;
+      // 数据库里可能先看到这条任务（当时还没标成工作台发起，被当成 MCP 建了一张卡）：去掉那张重复的
+      const dup = byTask.get(ev.data.task_id); if (dup && dup !== t) { const i = tasks.indexOf(dup); if (i >= 0) tasks.splice(i, 1); $(`#feed [data-id="${dup.id}"]`)?.remove(); } t.taskId = ev.data.task_id; t.waiting = 0; t.waitNote = null; byTask.set(ev.data.task_id, t); setStage(t, "queued"); log("app", `#${ev.task_id.slice(0, 6)} 已交给 gflow`); });
     const taskEv = isNew => ev => { const tv = ev.data.task; if (tv) fromTaskView(tv, isNew); };
     on("task.created", taskEv(true)); on("task.stage", taskEv(false)); on("task.updated", taskEv(false));
     on("pace.cooldown", () => refreshState());
