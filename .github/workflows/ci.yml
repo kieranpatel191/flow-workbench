@@ -1,4 +1,4 @@
-# 测试与打包：每次推送都在 Windows / macOS / Linux 上跑后端测试；
+# 测试与打包：每次推送都在 Windows / Linux 上跑后端测试（macOS 在开发机上跑）；
 # 测试通过后在 GitHub 的 Windows x64 云电脑和 macOS 上打出桌面安装包。
 # 推送 v* 标签时，安装包自动发到 Releases。
 name: CI
@@ -25,7 +25,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        # macOS 的测试在开发机上每次全量跑；GitHub 的 Apple 芯片云电脑经常排不上队，不放进必过的矩阵
+        os: [windows-latest, ubuntu-latest]
     defaults:
       run:
         working-directory: backend

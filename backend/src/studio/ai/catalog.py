@@ -138,6 +138,9 @@ def child_env(bin_path: Path | None = None) -> dict[str, str]:
             seen.append(p)
     env["PATH"] = os.pathsep.join(seen)
     env.setdefault("NO_COLOR", "1")
+    # Windows 上 Python 写管道默认用系统代码页（cp1252 / gbk），一碰到中文就报错或乱码；统一成 UTF-8
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     return env
 
 

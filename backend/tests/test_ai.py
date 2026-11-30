@@ -323,3 +323,10 @@ def test_npm_cmd_shim_runs_node_script_directly(tmp_path):
     other = tmp_path / "tool.bat"
     other.write_text("@echo hi\r\n", encoding="utf-8")
     assert command_for(other, ["a"])[:2] == ["cmd", "/c"]
+
+
+def test_child_env_forces_utf8_for_python_based_agents():
+    """Windows 上 Python 子进程默认按系统代码页写管道，中文会让它崩溃（CI 实测）。"""
+    from studio.ai.catalog import child_env
+    env = child_env()
+    assert env["PYTHONUTF8"] == "1" and env["PYTHONIOENCODING"] == "utf-8"
