@@ -6,6 +6,8 @@
   if (DEMO) return;
 
   // ---------- 小工具 ----------
+  // 在桌面应用里：外壳注入的标记，或 Tauri 的通道（Windows 上标记可能晚一步才加上）
+  const inApp = () => document.documentElement.classList.contains("in-app") || !!window.__TAURI_INTERNALS__;
   async function call(url, opt) {
     const r = await fetch(url, opt);
     const body = await r.json().catch(() => ({}));
@@ -433,7 +435,7 @@
     act("up1080")?.remove();   // 不做超分：需要 720p 就直接生成 720p
     if (act("finder")) { act("finder").querySelector("span").textContent = it.path ? it.path.split("/").slice(-2).join("/") : "原文件"; act("finder").onclick = () => {
       if (!it.path) return toast("这条在本机没有文件");
-      if (document.documentElement.classList.contains("in-app")) { location.href = "flowstudio://reveal?path=" + encodeURIComponent(it.path); return; }   // Mac 应用：直接在访达里选中
+      if (inApp()) { location.href = "flowstudio://reveal?path=" + encodeURIComponent(it.path); return; }   // Mac 应用：直接在访达里选中
       navigator.clipboard?.writeText(it.path); toast("文件路径已复制（在 Mac 应用里会直接在访达中显示）");
     }; }
     if (act("first")) act("first").onclick = () => setWell("a", it, null, act("first"));
@@ -1033,7 +1035,7 @@
   }
   // 桌面应用里交给系统浏览器打开（外壳拦下非本机地址的跳转转给系统）；浏览器里开新标签
   function openExternal(url) {
-    if (document.documentElement.classList.contains("in-app")) location.href = url; else window.open(url, "_blank", "noopener");
+    if (inApp()) location.href = url; else window.open(url, "_blank", "noopener");
   }
   function setAuth(a) {
     if (!a) return;

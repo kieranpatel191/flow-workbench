@@ -518,7 +518,9 @@ fn is_local_page(url: &url::Url) -> bool {
 const INIT_JS: &str = r#"
 (function () {
   var win = /Windows/.test(navigator.userAgent);
-  document.documentElement.classList.add("in-app", win ? "os-win" : "os-mac");
+  // Windows（WebView2）执行这段时 <html> 还没建出来，要等它出现再加标记（macOS 上一开始就有）
+  function mark() { var d = document.documentElement; if (!d) return false; d.classList.add("in-app", win ? "os-win" : "os-mac"); return true; }
+  if (!mark()) new MutationObserver(function (_, o) { if (mark()) o.disconnect(); }).observe(document, { childList: true });
   if (location.origin !== "http://127.0.0.1:8780") return;
   var css = ".in-app .lights{visibility:hidden}.os-win .lights{display:none}.in-app .tb{-webkit-user-select:none;user-select:none;cursor:default}";
   document.addEventListener("DOMContentLoaded", function () { var s = document.createElement("style"); s.textContent = css; document.head.append(s); });
