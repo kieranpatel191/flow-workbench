@@ -349,7 +349,7 @@ tasks/      开发记录：待办、经验教训
 ## 测试
 
 ```bash
-cd backend && uv run pytest -q        # 152 项，不联网、不扣点；智能体用假脚本模拟
+cd backend && uv run pytest -q        # 154 项，不联网、不扣点；智能体用假脚本模拟
 ```
 
 ## 已知限制
