@@ -362,9 +362,11 @@
   let credRetry = null, credTries = 0;
   async function loadCredits(refresh) {
     clearTimeout(credRetry);
+    // 没登录时不读余额（读也读不到，还会让 gflow 白白启动浏览器）；登录成功后会自动再读
+    if (window.FS?.needsLogin?.()) { $("#bal").textContent = "登录后显示"; $("#balTop").textContent = "—"; return; }
     let ok = false;
     try { const r = await call(`/api/credits?refresh=${!!refresh}`); if (r.credits != null) { ok = true; credTries = 0; balance = r.credits; $("#bal").textContent = nf(r.credits); $("#balTop").textContent = nf(r.credits); }
-      else if (/no-profile|auth|login/.test(r.error?.type || "")) { $("#bal").textContent = "登录后显示"; $("#balTop").textContent = "—"; } } catch (e) {}
+      else if (/auth-required|no-profile|auth|login/.test(r.error?.type || "")) { ok = true; $("#bal").textContent = "登录后显示"; $("#balTop").textContent = "—"; } } catch (e) {}
     if (!ok) credRetry = setTimeout(() => loadCredits(false), [5, 15, 30, 60][Math.min(credTries++, 3)] * 1000);
   }
   setInterval(() => loadCredits(false), 5 * 60 * 1000);
@@ -1043,7 +1045,10 @@
     AUTH = a;
     if (key === authWas) { renderConn(); return; }
     const before = authWas && JSON.parse(authWas)[0]; authWas = key;
-    if (a.state === "ok" && before && before !== "ok") { toast(`已登录 Google${a.email ? "：" + a.email : ""}`); loadCredits(true); }
+    const wasNeed = before === "none" || before === "expired";
+    if (a.state === "ok" && wasNeed) { toast(`已登录 Google${a.email ? "：" + a.email : ""}`); loadCredits(true); }   // 真的刚登录上
+    else if (a.state === "ok" && before !== "ok") loadCredits(false);   // 打开时确认登录有效（不是新登录，不弹提示）
+    if (authNeed()) loadCredits(false);                                  // 没登录：停掉重试，显示「登录后显示」
     renderAuth();
   }
   function needLogin() {
@@ -1059,7 +1064,7 @@
   window.FS = {
     call, post, startJob, setWell, setExtend, loadMedia, refreshState, toastAct, kindLabel, fmtSec, store, shotCost, renderStory,
     S: () => S, characters: () => characters, refreshChars,
-    login, setAuth, renderConn, needLogin,
+    login, setAuth, renderConn, needLogin, needsLogin: () => authNeed(),
   };
 
   // ---------- 开场 ----------

@@ -91,6 +91,15 @@ class Auth:
         return self.cmd or [gflow_bin()]
 
     # ----- 状态 -----
+    @property
+    def checking(self) -> asyncio.Lock:
+        """检查登录时持有的锁；别处可以等它释放来拿到检查结果。"""
+        return self._lock
+
+    @property
+    def state(self) -> str:
+        return self._status["state"]
+
     def snapshot(self) -> dict[str, Any]:
         return {**self._status, "login_running": self.login_running, "login_error": self._login_error,
                 "chrome": chrome_installed()}

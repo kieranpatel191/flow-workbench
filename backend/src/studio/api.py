@@ -398,8 +398,7 @@ class Studio:
                 self.emit("engine.status", running=True, version=await self.engine.version())
             except EngineError as e:
                 self.emit("engine.status", running=False, error=str(e))
-            self._spawn(self._warm_balance())
-            self._spawn(self.auth.check())
+            self._spawn(self._check_then_warm())
         self._spawn(self._pump_watch())
 
     def _on_auth(self, snap: dict[str, Any]) -> None:
@@ -420,6 +419,22 @@ class Studio:
                 self.emit("engine.status", running=True)
         await self._warm_balance()
         self.emit("credits.changed")
+
+    async def _check_then_warm(self) -> None:
+        """先确认登录，登录有效才预热余额：没登录时读余额会让 gflow 白白去启动浏览器。"""
+        await self.auth.check()
+        if self.auth.state == "ok":
+            await self._warm_balance()
+
+    async def credits(self, refresh: bool = False) -> dict[str, Any]:
+        """余额。确定没登录（从没登录或已失效）时不调用 gflow，直接告诉界面要先登录。"""
+        if self.auth.state == "checking":
+            async with self.auth.checking:   # 启动时登录检查还在跑：等它出结果再决定
+                pass
+        if self.auth.state in ("none", "expired"):
+            return {"credits": None, "at": now_iso(), "source": "error",
+                    "error": {"type": "auth-required", "detail": self.auth.snapshot().get("detail") or "需要先登录 Google"}}
+        return await self.quoter.balance(refresh=refresh)
 
     async def _warm_balance(self) -> None:
         """启动时先读一次余额（只读，不扣点），界面打开就能看到。"""
@@ -774,7 +789,7 @@ def create_app(studio: Studio | None = None) -> FastAPI:
 
     @app.get("/api/credits")
     async def credits(refresh: bool = False) -> dict[str, Any]:
-        return await s.quoter.balance(refresh=refresh)
+        return await s.credits(refresh=refresh)
 
     @app.get("/api/media")
     async def media_list(limit: str | None = None, kind: str | None = None) -> list[dict[str, Any]]:
