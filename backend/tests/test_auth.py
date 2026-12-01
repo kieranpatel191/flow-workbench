@@ -90,6 +90,29 @@ async def test_login_flow_notifies(fake):
     assert seen[-1]["state"] == "ok" and seen[-1]["login_running"] is False and seen[-1]["login_error"] == ""
 
 
+def test_parse_login_error_cases():
+    from studio.auth import NO_CHROME, parse_login_error
+
+    playwright = ("Launching internal Chromium...\n{\"event\": \"chrome_missing\"}\n"
+                  "Unexpected error during login: BrowserType.launch_persistent_context: Executable doesn't exist at C:\\x\\chrome.exe\n"
+                  "\u2554\u2550\u2550\u2557\n\u2551 playwright install \u2551\n\u255a\u2550\u2550\u255d\n")
+    assert parse_login_error(1, playwright) == NO_CHROME
+    assert "\u2550" not in parse_login_error(1, "Unexpected error: boom\n\u255a\u2550\u2550\u255d\n")
+    assert parse_login_error(1, "Unexpected error: boom\n\u255a\u2550\u2550\u255d\n") == "Unexpected error: boom"
+    assert parse_login_error(3, "") == "登录没有完成（退出码 3）"
+
+
+async def test_login_without_chrome_does_not_spawn(fake, monkeypatch):
+    cmd, f = fake
+    monkeypatch.setattr(auth_mod, "chrome_installed", lambda: False)
+    seen: list[dict] = []
+    a = Auth(cmd=cmd, on_change=seen.append)
+    snap = await a.login()
+    assert snap["login_running"] is False and "Google Chrome" in snap["login_error"] and snap["chrome"] is False
+    assert a._login is None and not f.exists()       # 没有启动 gflow，也没有产生登录
+    assert seen and "Google Chrome" in seen[-1]["login_error"]
+
+
 async def test_login_failure_keeps_reason(fake, monkeypatch):
     cmd, _ = fake
     monkeypatch.setenv("FAKE_LOGIN", "fail")
@@ -97,7 +120,7 @@ async def test_login_failure_keeps_reason(fake, monkeypatch):
     await a.login()
     await asyncio.wait_for(a._login_task, 20)
     s = a.snapshot()
-    assert s["state"] == "none" and "closed before sign-in" in s["login_error"]
+    assert s["state"] == "none" and s["login_error"] == "登录窗口在完成前被关掉了"
 
 
 def test_routes_and_state(fake, monkeypatch):

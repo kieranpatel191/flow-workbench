@@ -995,7 +995,8 @@
   $("#comp")?.before(authBar);
   const authNeed = () => AUTH.state === "none" || AUTH.state === "expired";
   async function login() {
-    try { setAuth(await post("/api/auth/login", {})); } catch (e) { toast("没能打开登录窗口：" + e.message); }
+    try { const r = await post("/api/auth/login", {}); setAuth(r); if (!r.login_running && r.login_error) toast(r.chrome ? r.login_error : "还没找到 Google Chrome，装好后再试"); }
+    catch (e) { toast("没能打开登录窗口：" + e.message); }
   }
   async function cancelLogin() { try { setAuth(await post("/api/auth/cancel", {})); } catch (e) {} }
   function renderConn() {
@@ -1015,16 +1016,24 @@
       authBar.className = "authbar busy";
       authBar.innerHTML = `<span class="ab-ic"><i class="spin"></i></span><div class="ab-t"><b>在弹出的浏览器窗口里登录 Google</b><span>登录完成后窗口会自己关掉，这里随即变好。没看到窗口？它可能在其他窗口后面。</span></div><button class="ab-b ghost" data-a="cancel">取消</button>`;
     } else {
-      const browser = AUTH.chrome ? "Chrome" : "浏览器";
+      const title = AUTH.state === "expired" ? "Google 登录已失效" : "先登录 Google 账号";
+      const body = AUTH.chrome
+        ? "登录后才能生成作品、读取积分余额。会打开一个 Chrome 窗口，你在里面登录自己的账号，工作台不经手密码。"
+        : "登录要用 Google Chrome（Google 会拦截其他浏览器的自动登录），这台电脑还没装。装好后回来点「已装好，登录」。";
+      const btns = AUTH.chrome ? `<button class="ab-b" data-a="login">登录 Google</button>`
+        : `<button class="ab-b ghost" data-a="login">已装好，登录</button><button class="ab-b" data-a="chrome">下载 Chrome</button>`;
       authBar.className = "authbar";
-      authBar.innerHTML = `<span class="ab-ic">${icon}</span><div class="ab-t"><b>${AUTH.state === "expired" ? "Google 登录已失效" : "先登录 Google 账号"}</b>`
-        + `<span>登录后才能生成作品、读取积分余额。会打开一个 ${browser} 窗口，你在里面登录自己的账号，工作台不经手密码。</span>`
-        + (AUTH.chrome ? "" : `<span class="ab-n">建议先装 Google Chrome 再登录：Google 经常拦截其他浏览器的自动登录。<a href="https://www.google.com/chrome/" target="_blank" rel="noopener">下载 Chrome</a></span>`)
-        + (AUTH.login_error ? `<span class="ab-e"></span>` : "") + `</div><button class="ab-b" data-a="login">登录 Google</button>`;
+      authBar.innerHTML = `<span class="ab-ic">${icon}</span><div class="ab-t"><b>${title}</b><span>${body}</span>`
+        + (AUTH.login_error && !(AUTH.chrome === false && /Chrome/.test(AUTH.login_error)) ? `<span class="ab-e"></span>` : "") + `</div><div class="ab-bs">${btns}</div>`;
       const e = authBar.querySelector(".ab-e"); if (e) e.textContent = "上次没登录成功：" + AUTH.login_error;
     }
+    authBar.querySelector('[data-a="chrome"]')?.addEventListener("click", () => openExternal("https://www.google.com/chrome/"));
     authBar.querySelector('[data-a="login"]')?.addEventListener("click", login);
     authBar.querySelector('[data-a="cancel"]')?.addEventListener("click", cancelLogin);
+  }
+  // 桌面应用里交给系统浏览器打开（外壳拦下非本机地址的跳转转给系统）；浏览器里开新标签
+  function openExternal(url) {
+    if (document.documentElement.classList.contains("in-app")) location.href = url; else window.open(url, "_blank", "noopener");
   }
   function setAuth(a) {
     if (!a) return;

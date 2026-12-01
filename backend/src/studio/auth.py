@@ -53,6 +53,28 @@ def parse_status(code: int, out: str) -> dict[str, Any]:
     return {"state": "expired", "email": None, "detail": last[:200] or "保存的登录已失效"}
 
 
+NO_CHROME = "这台电脑没有 Google Chrome，登录需要它（Google 会拦截其他浏览器的自动登录）。装好 Chrome 后再点「登录 Google」。"
+_BOX = re.compile(r"[\u2500-\u257f]")
+
+
+def parse_login_error(code: int, out: str) -> str:
+    """把 `gflow auth login` 的失败输出翻成一句人话（原文的最后一行常常只是框线）。"""
+    text = _ANSI.sub("", out)
+    low = text.lower()
+    if "executable doesn't exist" in low or "playwright install" in low or "chrome binary not found" in low:
+        return NO_CHROME
+    if "timed out" in low or "timeout" in low:
+        return "等太久没有登录完成，浏览器窗口已关闭。需要时再点一次「登录 Google」"
+    if "closed" in low and ("browser" in low or "window" in low or "target" in low):
+        return "登录窗口在完成前被关掉了"
+    lines = [_BOX.sub("", ln).strip(" |:") for ln in text.splitlines()]
+    lines = [ln for ln in lines if re.search(r"[A-Za-z\u4e00-\u9fff]", ln) and not ln.startswith("{")]
+    for ln in lines:
+        if "error" in ln.lower():
+            return ln[:240]
+    return (lines[-1] if lines else f"登录没有完成（退出码 {code}）")[:240]
+
+
 class Auth:
     def __init__(self, *, cmd: list[str] | None = None, env: dict[str, str] | None = None, on_change: Callable[[dict[str, Any]], None] | None = None) -> None:
         self.cmd = cmd          # 测试里换成假的 gflow；默认用同一环境里的 gflow
@@ -111,6 +133,11 @@ class Auth:
         """打开浏览器窗口让你登录；立即返回，登录结束后通过 on_change 通知。"""
         if self.login_running:
             return self.snapshot()
+        if not chrome_installed():
+            self._login_error = NO_CHROME
+            snap = self.snapshot()
+            self.on_change(snap)
+            return snap
         self._login_error = ""
         self._login = await asyncio.create_subprocess_exec(
             *self._gflow(), "auth", "login", "--browser", "auto", env=self.env,
@@ -130,8 +157,8 @@ class Auth:
             self._login_error = "等了 15 分钟还没登录完成，已经关掉。需要时再点一次「登录」"
         text = _ANSI.sub("", out.decode(errors="replace"))
         if proc.returncode and not self._login_error:
-            last = [ln.strip() for ln in text.splitlines() if ln.strip()]
-            self._login_error = (last[-1] if last else f"登录没有完成（退出码 {proc.returncode}）")[:240]
+            self._login_error = parse_login_error(proc.returncode, text)
+            log.warning("auth.login_failed", code=proc.returncode, output=text[-1500:])
         log.info("auth.login_done", code=proc.returncode)
         await self.check()
         self.on_change(self.snapshot())   # 无论状态变没变，都告诉界面「登录窗口已关」
