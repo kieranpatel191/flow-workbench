@@ -104,11 +104,25 @@ fn venv_studio(venv: &Path) -> PathBuf {
 
 /// 版本 + 依赖锁 + 后端源码的指纹：变了（升级应用）就重新同步一次环境
 fn runtime_stamp(rt: &Path) -> String {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() { walk(&p, out) } else { out.push(p) }
+        }
+    }
+    let backend = rt.join("backend");
+    let mut files = vec![backend.join("uv.lock"), backend.join("pyproject.toml")];
+    let mut src = Vec::new();
+    walk(&backend.join("src"), &mut src);
+    src.sort();
+    files.extend(src);
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut feed = |b: &[u8]| for x in b { h ^= *x as u64; h = h.wrapping_mul(0x0100_0000_01b3); };
     feed(env!("CARGO_PKG_VERSION").as_bytes());
-    for f in ["uv.lock", "pyproject.toml"] {
-        feed(&fs::read(rt.join("backend").join(f)).unwrap_or_default());
+    for f in files {
+        feed(f.strip_prefix(&backend).unwrap_or(&f).to_string_lossy().replace('\\', "/").as_bytes());
+        feed(&fs::read(&f).unwrap_or_default());
     }
     format!("{}-{h:016x}", env!("CARGO_PKG_VERSION"))
 }
@@ -167,7 +181,8 @@ fn prepare_runtime(rt: &Path, window: &WebviewWindow) -> Result<PathBuf, String>
     let log = data.join("setup.log");
     let uv = rt.join("bin").join(if cfg!(windows) { "uv.exe" } else { "uv" });
     let mut cmd = uv_command(&uv);
-    cmd.args(["sync", "--frozen", "--no-dev", "--python", "3.12", "--project"]).arg(rt.join("backend"))
+    // --no-editable：把后端装进环境本身，不留指向安装目录的 .pth（目录名「Flow 工作台」含中文，Python 3.12 按系统代码页读 .pth 会乱码）
+    cmd.args(["sync", "--frozen", "--no-dev", "--no-editable", "--reinstall-package", "flow-studio", "--python", "3.12", "--project"]).arg(rt.join("backend"))
         .env("UV_PROJECT_ENVIRONMENT", &venv)
         .env("UV_PYTHON_INSTALL_DIR", data.join("python"))
         .env("UV_CACHE_DIR", data.join("cache"))
