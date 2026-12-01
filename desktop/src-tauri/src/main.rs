@@ -31,6 +31,10 @@ static BOOTING: AtomicBool = AtomicBool::new(false);
 
 struct Backend(Mutex<Option<Child>>);
 
+/// 正在准备运行环境的 uv（退出应用时要一起停掉，否则它会在后台继续跑）
+static SETUP: Mutex<Option<Child>> = Mutex::new(None);
+const SETUP_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+
 fn home() -> PathBuf {
     let v = if cfg!(windows) { std::env::var("USERPROFILE") } else { std::env::var("HOME") };
     PathBuf::from(v.unwrap_or_else(|_| ".".into()))
@@ -193,6 +197,7 @@ fn prepare_runtime(rt: &Path, window: &WebviewWindow) -> Result<PathBuf, String>
     let mut child = cmd.spawn().map_err(|e| format!("自带的 uv 没能运行：{e}"))?;
     let out = child.stdout.take();
     let err = child.stderr.take();
+    *SETUP.lock().unwrap() = Some(child);
     let tail: std::sync::Arc<Mutex<Vec<String>>> = Default::default();
     let mut readers = Vec::new();
     for pipe in [out.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>), err.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
@@ -215,7 +220,28 @@ fn prepare_runtime(rt: &Path, window: &WebviewWindow) -> Result<PathBuf, String>
             }
         }));
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
+    // 等 uv 结束：超过 20 分钟就停掉；退出应用时 SETUP 会被清空（uv 已被停掉）
+    let started = std::time::Instant::now();
+    let status = loop {
+        let mut guard = SETUP.lock().unwrap();
+        let Some(c) = guard.as_mut() else { return Err("准备运行环境被中断了".into()) };
+        match c.try_wait() {
+            Ok(Some(st)) => {
+                guard.take();
+                break st;
+            }
+            Ok(None) if started.elapsed() > SETUP_TIMEOUT => {
+                let mut c = guard.take().unwrap();
+                drop(guard);
+                stop_backend(&mut c);
+                return Err(format!("准备运行环境超过 20 分钟还没完成，已经停下。多半是网络太慢或连不上下载地址。\n完整日志：\n{}", log.display()));
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        drop(guard);
+        thread::sleep(Duration::from_millis(300));
+    };
     for r in readers {
         let _ = r.join();
     }
@@ -224,6 +250,8 @@ fn prepare_runtime(rt: &Path, window: &WebviewWindow) -> Result<PathBuf, String>
         return Err(format!("准备运行环境失败（多半是网络连不上 Python 或 PyPI 的下载地址）。\n{t}\n完整日志：\n{}", log.display()));
     }
     let _ = fs::write(&stamp_file, &stamp);
+    // 下载缓存装完就用不到了（约 270 MB）。环境里的文件是复制或硬链接过去的，删缓存不影响已装好的环境
+    let _ = fs::remove_dir_all(data.join("cache"));
     Ok(studio)
 }
 
@@ -304,15 +332,15 @@ fn js_str(s: &str) -> String {
 }
 
 fn show_error(window: &WebviewWindow, title: &str, detail: &str, can_pick: bool) {
-    let _ = window.eval(&format!("window.showError && showError({}, {}, {})", js_str(title), js_str(detail), can_pick));
+    let _ = window.eval(format!("window.showError && showError({}, {}, {})", js_str(title), js_str(detail), can_pick));
 }
 
 fn show_progress(window: &WebviewWindow, title: &str, detail: &str) {
-    let _ = window.eval(&format!("window.showProgress && showProgress({}, {})", js_str(title), js_str(detail)));
+    let _ = window.eval(format!("window.showProgress && showProgress({}, {})", js_str(title), js_str(detail)));
 }
 
 fn show_step(window: &WebviewWindow, step: &str) {
-    let _ = window.eval(&format!("window.showStep && showStep({})", js_str(step)));
+    let _ = window.eval(format!("window.showStep && showStep({})", js_str(step)));
 }
 
 /// 找后端 → 拉起 → 等就绪 → 窗口切到工作台 → 开始收事件
@@ -574,7 +602,7 @@ fn zh_menu<R: Runtime>(h: &AppHandle<R>) -> tauri::Result<Menu<R>> {
 fn main() {
     let mut builder = tauri::Builder::default();
     if cfg!(target_os = "macos") {
-        builder = builder.menu(|h| zh_menu(h));   // Windows 上不显示菜单栏，快捷键照常可用
+        builder = builder.menu(zh_menu);   // Windows 上不显示菜单栏，快捷键照常可用
     }
     let app = builder
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -664,6 +692,9 @@ fn main() {
                 });
         }
         RunEvent::Exit => {
+            if let Some(mut c) = SETUP.lock().unwrap().take() {
+                stop_backend(&mut c);
+            }
             if let Some(b) = app.try_state::<Backend>() {
                 if let Some(mut child) = b.0.lock().unwrap().take() {
                     stop_backend(&mut child);

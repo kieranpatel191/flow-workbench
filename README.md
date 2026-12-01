@@ -148,6 +148,8 @@ flowchart LR
 
 应用会自己拉起后端和 gflow 引擎，退出时一起关掉（Mac 上关窗口只是藏到 Dock，⌘Q 才退出）。
 
+卸载：Windows 在「设置 → 应用」里卸载，会一并删掉第一次打开时下载的运行环境（约 350 MB）；勾选「删除应用数据」还会删掉工作台的设置、账本和助手对话。Google 登录由 gflow 保存，和命令行共用，不会删。Mac 把应用拖到废纸篓后，运行环境在 `~/Library/Application Support/FlowStudio`，可以手动删掉。
+
 ### 开发者、命令行与 Agent：从源码运行
 
 需要 [uv](https://docs.astral.sh/uv/)（会自动装好 Python 3.12）和 Git；ffmpeg 可选（没装就用依赖里自带的那份）。想用导演助手，装好并登录任意一个智能体（Claude Code、Antigravity、Codex……），或准备一个模型 API 密钥。只有自己打包桌面应用时才需要 Rust 与 Node.js。
@@ -325,6 +327,7 @@ npx @tauri-apps/cli@2 build --bundles nsis        # Windows
 每次推送到 `main`，[GitHub Actions](.github/workflows/ci.yml) 会在 Windows / macOS / Linux 上跑后端测试，并在 GitHub 的 Windows x64 云电脑和 macOS 上打出安装包；推送 `v*` 标签时安装包自动发到 Releases。
 
 - 打包前先运行 `bash desktop/scripts/stage-runtime.sh`：把后端源码、`uv.lock`、界面和 uv 放进安装包（CI 会自动做）。装好的应用第一次打开时用这份 uv 按 `uv.lock` 装好环境，放在 `%LOCALAPPDATA%\FlowStudio\runtime`（Windows）或 `~/Library/Application Support/FlowStudio/runtime`（macOS）；应用升级后依赖有变化会自动再同步一次。
+- 推送 `v*` 标签时，如果 macOS 打包任务排不上 GitHub 的 Apple 芯片云电脑（失败信息是 "The job was not acquired by Runner"），在 Apple 芯片的 Mac 上检出这个标签，运行 `bash desktop/scripts/release-mac-local.sh v0.2.2`，脚本会在本机打 dmg 并传到对应版本的 Releases。
 - 找后端的顺序：环境变量 `FLOW_STUDIO_BACKEND` → 你在启动页选过的仓库 → 打包时的仓库位置 → 用户目录下常见位置（`development/`、`Documents/`、`Desktop/` 里的 `flow-workbench`，都要求 `backend/.venv` 已装好）→ 安装包自带的后端。
 - macOS 上后端通过交互式 zsh 启动，能读到 `~/.zshrc` 里的代理设置；日志在 `~/Library/Logs/FlowStudio/backend.log`。Windows 上直接启动、不弹命令行窗口，日志在 `%LOCALAPPDATA%\FlowStudio\Logs\backend.log`。
 - 8780 端口上已经有后端（比如开发时手动起的）就直接复用，退出时不会关掉它。
