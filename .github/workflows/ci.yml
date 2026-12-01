@@ -1,5 +1,5 @@
 # 测试与打包：每次推送都在 Windows / Linux 上跑后端测试（macOS 在开发机上跑）；
-# 测试通过后在 GitHub 的 Windows x64 云电脑和 macOS 上打出桌面安装包。
+# 测试通过后在 GitHub 的 Windows x64 云电脑和 macOS 上打出桌面安装包（自带后端，装完即用）。
 # 推送 v* 标签时，安装包自动发到 Releases。
 name: CI
 
@@ -85,6 +85,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      # 安装包自带后端：后端源码、界面和 uv 一起打进去，用户装完第一次打开时自动装好 Python 和依赖
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.21"
+
+      - name: 准备自带的后端
+        shell: bash
+        run: bash desktop/scripts/stage-runtime.sh
 
       - name: 编译并打包
         working-directory: desktop

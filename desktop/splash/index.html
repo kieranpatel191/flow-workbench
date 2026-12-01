@@ -19,6 +19,14 @@
   .err b { color: var(--bad); }
   button { margin-top: 6px; height: 32px; padding: 0 16px; border: 0; border-radius: 9px; background: #0a84ff; color: #fff; font: 600 13px -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; cursor: pointer; }
   button:disabled { opacity: .6; cursor: default; }
+  .bar { width: 220px; height: 4px; border-radius: 2px; background: rgba(127,127,127,.18); overflow: hidden; margin-top: 4px; }
+  .bar i { display: block; width: 40%; height: 100%; border-radius: 2px; background: #0a84ff; animation: slide 1.4s ease-in-out infinite; }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+  @media (prefers-reduced-motion: reduce) { .bar i { animation-duration: 3s; } }
+  .step { font-size: 12px; color: var(--ink2); min-height: 18px; font-variant-numeric: tabular-nums; }
+  .err .bar, .err .step { display: none; }
+  pre { margin: 0; max-width: min(640px, 86vw); max-height: 140px; overflow: auto; text-align: left; font: 11px/1.5 ui-monospace, Menlo, Consolas, monospace; color: var(--ink2); background: rgba(127,127,127,.1); padding: 8px 10px; border-radius: 8px; white-space: pre-wrap; -webkit-user-select: text; user-select: text; }
+  .link { background: none; color: #0a84ff; font-weight: 500; height: auto; padding: 0; margin: 0; }
   code { font: 12px ui-monospace, Menlo, monospace; background: rgba(127,127,127,.14); padding: 2px 6px; border-radius: 6px; -webkit-user-select: text; user-select: text; }
 </style>
 </head>
@@ -27,24 +35,49 @@
     <img src="icon.png" alt="">
     <b id="t">正在启动工作台…</b>
     <span id="s">启动 gflow 引擎，通常几秒钟</span>
+    <div class="bar" id="bar" hidden><i></i></div>
+    <div class="step" id="step"></div>
   </div>
 <script>
-  // 原生端在后端起不来时调用；canPick：给一个「选择仓库文件夹」按钮
-  window.showError = function (title, detail, canPick) {
-    document.getElementById("box").classList.add("err");
-    document.getElementById("t").textContent = title;
-    const s = document.getElementById("s"); s.textContent = "";
-    detail.split("\n").forEach((line, i) => { if (i) s.append(document.createElement("br")); const c = /^(~\/|\/|[A-Za-z]:\\)/.test(line); const el = document.createElement(c ? "code" : "span"); el.textContent = line; s.append(el); });
-    let b = document.getElementById("pick");
-    if (canPick && !b) {
-      b = document.createElement("button"); b.id = "pick"; b.textContent = "选择 flow-workbench 文件夹…";
-      b.onclick = async () => {
-        b.disabled = true; b.textContent = "等你选择…";
-        try { await window.__TAURI_INTERNALS__.invoke("choose_backend"); document.getElementById("box").classList.remove("err"); document.getElementById("t").textContent = "正在启动工作台…"; s.textContent = "启动 gflow 引擎，通常几秒钟"; b.remove(); }
-        catch (e) { b.disabled = false; b.textContent = "重新选择…"; s.textContent = String(e); }
-      };
-      document.getElementById("box").append(b);
-    }
+  const $ = id => document.getElementById(id);
+  const invoke = (cmd) => window.__TAURI_INTERNALS__.invoke(cmd);
+  let started = 0, tick = null, last = "";
+  // 长时间的准备（第一次下载 Python 和依赖）：显示进度条、当前步骤和已用时间
+  window.showProgress = function (title, detail) {
+    $("box").classList.remove("err"); clearButtons();
+    $("t").textContent = title; $("s").textContent = detail;
+    const long = !/正在启动工作台/.test(title);
+    $("bar").hidden = !long; $("step").textContent = "";
+    clearInterval(tick); last = "";
+    if (long) { started = Date.now(); tick = setInterval(paintStep, 1000); }
+  };
+  window.showStep = function (step) { last = step; paintStep(); };
+  function paintStep() {
+    if (!started) return;
+    const s = Math.round((Date.now() - started) / 1000), t = s < 60 ? s + " 秒" : Math.floor(s / 60) + " 分 " + (s % 60) + " 秒";
+    $("step").textContent = (last ? last + " · " : "") + "已用 " + t;
+  }
+  function clearButtons() { document.querySelectorAll(".acts").forEach(e => e.remove()); }
+  // 原生端在起不来时调用：给「重试」，开发者还可以改用本机的 flow-workbench 仓库
+  window.showError = function (title, detail) {
+    clearInterval(tick); started = 0;
+    $("box").classList.add("err"); $("bar").hidden = true;
+    $("t").textContent = title;
+    const s = $("s"); s.textContent = "";
+    const lines = detail.split("\n"), first = lines.shift();
+    s.append(first);
+    const rest = lines.filter(l => l.trim());
+    if (rest.length) { const pre = document.createElement("pre"); pre.textContent = rest.join("\n"); s.after(pre); pre.classList.add("acts"); }
+    const acts = document.createElement("div"); acts.className = "acts"; acts.style.cssText = "display:grid;gap:8px;justify-items:center";
+    const retry = document.createElement("button"); retry.textContent = "重试";
+    retry.onclick = () => { retry.disabled = true; invoke("retry_boot"); };
+    const pick = document.createElement("button"); pick.className = "link"; pick.textContent = "开发者：改用本机的 flow-workbench 仓库…";
+    pick.onclick = async () => {
+      pick.disabled = true;
+      try { await invoke("choose_backend"); }
+      catch (e) { pick.disabled = false; if (String(e) !== "没有选择") window.showError("这个文件夹用不了", String(e)); }
+    };
+    acts.append(retry, pick); $("box").append(acts);
   };
 </script>
 </body>

@@ -223,6 +223,7 @@
     if (extendCtx) setExtend(null);
   };
   async function startJob(req, label, c, cmd) {
+    if (window.FS?.needLogin?.()) return null;
     try {
       const job = await post("/api/generate", { ...req, credits_est: c });
       if (req.args?.prompt) pushHistory(req.args.prompt);
@@ -313,6 +314,8 @@
     on("task.created", taskEv(true)); on("task.stage", taskEv(false)); on("task.updated", taskEv(false));
     on("pace.cooldown", () => refreshState());
     on("engine.status", ev => { if (ev.data.settings_changed) loadSettings(); });
+    on("auth.status", ev => window.FS?.setAuth?.(ev.data));
+    on("credits.changed", () => loadCredits(true));
     es.onopen = () => { $(".offline")?.remove(); };
     es.onerror = () => { if (!$(".offline")) { const d = document.createElement("div"); d.className = "offline"; d.textContent = "和后端的连接断了，正在重连…"; win.append(d); } };
   }
@@ -349,8 +352,7 @@
       const prevBud = JSON.stringify(S?.budget);
       S = await call("/api/state"); syncLocalFromServer(); govRender(); budRender(); $(".offline")?.remove();
       if (JSON.stringify(S.budget) !== prevBud) renderCost();   // 额度变了，费用旁的提醒跟着变
-      const on = !!S.engine?.running, lbl = $("#conn .lbl"); if (lbl) lbl.textContent = on ? "gflow 已连接 ·" : "gflow 未运行 ·";
-      $("#conn")?.classList.toggle("off", !on);
+      if (S.auth) window.FS?.setAuth?.(S.auth); else window.FS?.renderConn?.();
     }
     catch (e) { /* 断线提示由事件流负责 */ }
   }
@@ -359,7 +361,8 @@
   async function loadCredits(refresh) {
     clearTimeout(credRetry);
     let ok = false;
-    try { const r = await call(`/api/credits?refresh=${!!refresh}`); if (r.credits != null) { ok = true; credTries = 0; balance = r.credits; $("#bal").textContent = nf(r.credits); $("#balTop").textContent = nf(r.credits); } } catch (e) {}
+    try { const r = await call(`/api/credits?refresh=${!!refresh}`); if (r.credits != null) { ok = true; credTries = 0; balance = r.credits; $("#bal").textContent = nf(r.credits); $("#balTop").textContent = nf(r.credits); }
+      else if (/no-profile|auth|login/.test(r.error?.type || "")) { $("#bal").textContent = "登录后显示"; $("#balTop").textContent = "—"; } } catch (e) {}
     if (!ok) credRetry = setTimeout(() => loadCredits(false), [5, 15, 30, 60][Math.min(credTries++, 3)] * 1000);
   }
   setInterval(() => loadCredits(false), 5 * 60 * 1000);
@@ -816,8 +819,8 @@
     if (has("media-upload", "upload")) return R("上传没响应", "图片上传到 Flow 时没有回应。这是 Flow 偶发的问题，再来一次通常就好。", again);
     if (has("content-policy", "policy", "safety")) return R("内容政策", "Flow 认为提示词或画面不符合内容政策，没有出片。换个说法再试。", t.req ? [{ l: "改提示词", f: () => refill(t) }] : []);
     if (has("auth", "no-profile", "no-default-profile", "account-chooser", "aisandbox", "profile-access", "login"))
-      return R("登录失效", "gflow 保存的 Google 登录失效了。在终端里运行 gflow auth login 重新登录一次。",
-        [{ l: "复制登录命令", f: () => { navigator.clipboard?.writeText("gflow auth login"); toast("已复制：gflow auth login"); } }]);
+      return R("登录失效", "保存的 Google 登录失效了，重新登录一次就好。会打开一个浏览器窗口，在里面登录你自己的账号。",
+        [{ l: "重新登录 Google", f: () => window.FS?.login?.() }]);
     if (has("model-mode", "model-selection", "bad-parameter", "ui-mode-unavailable", "incompatib"))
       return R("组合不支持", "这个模型不支持当前的模式、分辨率或时长组合。换个模型或改短一点再试。", t.req ? [{ l: "改提示词与设置", f: () => refill(t) }] : []);
     if (has("reference-not-found", "media-attribution", "frame-extraction", "not found"))
@@ -986,10 +989,66 @@
       .observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["title", "placeholder", "aria-label"] });
   }
 
+  // ---------- Google 登录：没登录时顶栏变红，创作区上方给一键登录 ----------
+  let AUTH = { state: "checking" }, authWas = null;
+  const authBar = document.createElement("div"); authBar.className = "authbar"; authBar.hidden = true; authBar.setAttribute("role", "status");
+  $("#comp")?.before(authBar);
+  const authNeed = () => AUTH.state === "none" || AUTH.state === "expired";
+  async function login() {
+    try { setAuth(await post("/api/auth/login", {})); } catch (e) { toast("没能打开登录窗口：" + e.message); }
+  }
+  async function cancelLogin() { try { setAuth(await post("/api/auth/cancel", {})); } catch (e) {} }
+  function renderConn() {
+    const conn = $("#conn"), lbl = $("#conn .lbl"); if (!conn || !lbl) return;
+    const eng = !!S?.engine?.running;
+    const [txt, bad] = !eng ? ["gflow 未运行 ·", true] : AUTH.login_running ? ["正在登录 Google ·", true] : authNeed() ? ["未登录 Google ·", true] : ["gflow 已连接 ·", false];
+    lbl.textContent = txt; conn.classList.toggle("off", bad);
+    conn.title = AUTH.state === "ok" ? `已登录 ${AUTH.email || "Google"}` : authNeed() ? "点这里登录 Google" : "连接状态";
+  }
+  function renderAuth() {
+    renderConn();
+    const busy = !!AUTH.login_running, need = authNeed();
+    authBar.hidden = !(busy || need);
+    if (authBar.hidden) return;
+    const icon = '<svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="7" r="3.2"/><path d="M3.8 16.5c1-3 3.4-4.5 6.2-4.5s5.2 1.5 6.2 4.5"/></svg>';
+    if (busy) {
+      authBar.className = "authbar busy";
+      authBar.innerHTML = `<span class="ab-ic"><i class="spin"></i></span><div class="ab-t"><b>在弹出的浏览器窗口里登录 Google</b><span>登录完成后窗口会自己关掉，这里随即变好。没看到窗口？它可能在其他窗口后面。</span></div><button class="ab-b ghost" data-a="cancel">取消</button>`;
+    } else {
+      const browser = AUTH.chrome ? "Chrome" : "浏览器";
+      authBar.className = "authbar";
+      authBar.innerHTML = `<span class="ab-ic">${icon}</span><div class="ab-t"><b>${AUTH.state === "expired" ? "Google 登录已失效" : "先登录 Google 账号"}</b>`
+        + `<span>登录后才能生成作品、读取积分余额。会打开一个 ${browser} 窗口，你在里面登录自己的账号，工作台不经手密码。</span>`
+        + (AUTH.chrome ? "" : `<span class="ab-n">建议先装 Google Chrome 再登录：Google 经常拦截其他浏览器的自动登录。<a href="https://www.google.com/chrome/" target="_blank" rel="noopener">下载 Chrome</a></span>`)
+        + (AUTH.login_error ? `<span class="ab-e"></span>` : "") + `</div><button class="ab-b" data-a="login">登录 Google</button>`;
+      const e = authBar.querySelector(".ab-e"); if (e) e.textContent = "上次没登录成功：" + AUTH.login_error;
+    }
+    authBar.querySelector('[data-a="login"]')?.addEventListener("click", login);
+    authBar.querySelector('[data-a="cancel"]')?.addEventListener("click", cancelLogin);
+  }
+  function setAuth(a) {
+    if (!a) return;
+    const key = JSON.stringify([a.state, a.email, a.login_running, a.login_error, a.chrome]);
+    AUTH = a;
+    if (key === authWas) { renderConn(); return; }
+    const before = authWas && JSON.parse(authWas)[0]; authWas = key;
+    if (a.state === "ok" && before && before !== "ok") { toast(`已登录 Google${a.email ? "：" + a.email : ""}`); loadCredits(true); }
+    renderAuth();
+  }
+  function needLogin() {
+    if (!authNeed()) return false;
+    toast(AUTH.state === "expired" ? "Google 登录已失效，先重新登录" : "先登录 Google 账号再生成");
+    authBar.classList.remove("nudge"); void authBar.offsetWidth; authBar.classList.add("nudge");
+    return true;
+  }
+  $("#conn") && ($("#conn").onclick = () => authNeed() ? login() : AUTH.login_running ? toast("登录窗口已经打开，在那里登录") :
+    toast(AUTH.state === "ok" ? `已登录 ${AUTH.email || "Google"} · 余额在任务结束后自动刷新` : "正在确认 Google 登录状态…"));
+
   // ---------- 给导演助手（assistant.js）用的接口 ----------
   window.FS = {
     call, post, startJob, setWell, setExtend, loadMedia, refreshState, toastAct, kindLabel, fmtSec, store, shotCost, renderStory,
     S: () => S, characters: () => characters, refreshChars,
+    login, setAuth, renderConn, needLogin,
   };
 
   // ---------- 开场 ----------

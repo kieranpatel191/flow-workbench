@@ -469,7 +469,8 @@ async def test_thumb_generates_and_caches_video_and_image(
         assert t_img.is_file() and t_img.read_bytes().startswith(b"\xff\xd8\xff")
 
         # 命中缓存时不再需要 ffmpeg
-        monkeypatch.setattr(shutil, "which", lambda _name: None)
+        import studio.media as media_mod
+        monkeypatch.setattr(media_mod, "ffmpeg_exe", lambda: None)
         assert await lib.thumb("a-vid", width=240) == t_vid
 
         # 未命中缓存且没有 ffmpeg → 返回 None
@@ -509,3 +510,18 @@ def test_upscaled_versions_are_listed_next_to_parent(tmp_path, monkeypatch):
     assert lib.file_path(d["id"]) == up.resolve()
     assert lib.file_path("d_" + "0" * 20) is None
     assert lib._with_derived([parent], "image") == [parent]
+
+
+def test_ffmpeg_falls_back_to_bundled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本机没装 ffmpeg（Windows 用户的常态）时，用 imageio-ffmpeg 自带的那一份。"""
+    import studio.platform as plat
+
+    plat.ffmpeg_exe.cache_clear()
+    monkeypatch.setattr(plat.shutil, "which", lambda _name: None)
+    try:
+        exe = plat.ffmpeg_exe()
+        assert exe and Path(exe).is_file()
+        out = subprocess.run([exe, "-version"], capture_output=True, check=True)
+        assert out.stdout.startswith(b"ffmpeg version")
+    finally:
+        plat.ffmpeg_exe.cache_clear()

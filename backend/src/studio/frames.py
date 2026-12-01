@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import re
-import shutil
 from pathlib import Path
+
+from studio.platform import ffmpeg_exe
 
 LAST_FRAME_OFFSET_S = 0.25
 _NAME_OK = re.compile(r"^[A-Za-z0-9_.-]{1,160}\.png$")
@@ -31,7 +32,8 @@ class Frames:
         return p if p.parent == self.dir.resolve() and p.is_file() else None
 
     async def grab(self, src: Path, key: str, at: str = "last") -> Path:
-        if not shutil.which("ffmpeg"):
+        ffmpeg = ffmpeg_exe()
+        if not ffmpeg:
             raise FrameError("没找到 ffmpeg，抓不了帧")
         if not src.is_file():
             raise FrameError("找不到原视频文件")
@@ -48,7 +50,7 @@ class Frames:
         if out.is_file():
             return out
         proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-v", "error", "-y", *seek, "-i", str(src), "-frames:v", "1", str(out),
+            ffmpeg, "-v", "error", "-y", *seek, "-i", str(src), "-frames:v", "1", str(out),
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
         )
         _, err = await asyncio.wait_for(proc.communicate(), 30)

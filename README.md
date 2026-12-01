@@ -136,45 +136,32 @@ flowchart LR
 
 ## 快速开始
 
-### 需要
+### 只想用：下载安装包
 
-- macOS 13 以上，或 Windows 10 / 11（x64）；Google Chrome（gflow 用它驱动 Flow 页面）
-- [uv](https://docs.astral.sh/uv/)（会自动装好 Python 3.12）
-- [ffmpeg](https://ffmpeg.org/)（抓帧、缩略图）
-- 一个开通了 Google Flow 的账号
-- 想用导演助手：装好并登录任意一个智能体（Claude Code、Antigravity、Codex……），或准备一个模型 API 密钥
-- 只有自己打包桌面应用时才需要 Rust 与 Node.js
+1. 从 [Releases](https://github.com/kieranpatel191/flow-workbench/releases) 下载：Windows 10 / 11 用 `FlowStudio-…-windows-x64-setup.exe`，Mac（Apple 芯片）用 `FlowStudio-…-macos-arm64.dmg`。
+2. 安装后打开。**第一次打开**会自动下载 Python 和依赖（约 1–3 分钟，启动页上有进度，只需这一次），之后秒开。不用装 Python、uv、ffmpeg，也不用克隆仓库。
+3. 点创作区上方的 **「登录 Google」**，在弹出的 Chrome 窗口里登录你开通了 Flow 的账号。账号密码只在那个窗口里由你本人输入，工作台不经手。
 
-macOS：
+需要：一个开通了 Google Flow 的账号；建议装好 [Google Chrome](https://www.google.com/chrome/)（Google 经常拦截其他浏览器的自动登录）。第一次准备环境要能连上 Python 和 PyPI 的下载地址。
 
-```bash
-brew install uv ffmpeg
-```
+应用没有签名公证：Mac 第一次打开被拦的话，在「系统设置 → 隐私与安全性」里点「仍要打开」；Windows 弹出 SmartScreen 时点「更多信息 → 仍要运行」。
 
-Windows（PowerShell）：
+应用会自己拉起后端和 gflow 引擎，退出时一起关掉（Mac 上关窗口只是藏到 Dock，⌘Q 才退出）。
 
-```powershell
-winget install astral-sh.uv Gyan.FFmpeg Git.Git
-```
+### 开发者、命令行与 Agent：从源码运行
 
-### 安装与登录
+需要 [uv](https://docs.astral.sh/uv/)（会自动装好 Python 3.12）和 Git；ffmpeg 可选（没装就用依赖里自带的那份）。想用导演助手，装好并登录任意一个智能体（Claude Code、Antigravity、Codex……），或准备一个模型 API 密钥。只有自己打包桌面应用时才需要 Rust 与 Node.js。
 
 ```bash
 git clone https://github.com/kieranpatel191/flow-workbench.git
 cd flow-workbench/backend
 uv sync
-uv run gflow auth login --browser chrome   # 只需一次：弹出 Chrome，登录你的 Google 账号
+uv run gflow auth login --browser chrome   # 只需一次；也可以之后在工作台里点「登录 Google」
 ```
 
-### 打开工作台
+桌面应用发现本机有装好 `.venv` 的仓库时，会优先用仓库里的后端（改代码立即生效）。
 
-**方式一：桌面应用（推荐）**
-
-从 [Releases](https://github.com/kieranpatel191/flow-workbench/releases) 下载：Windows 用 `.exe` 安装包，Mac 用 `.dmg`。第一次打开如果找不到后端，启动页会请你选一下刚才克隆的 `flow-workbench` 文件夹，之后就记住了。
-
-应用会自己拉起后端和 gflow 引擎，退出时一起关掉（Mac 上关窗口只是藏到 Dock，⌘Q 才退出）。也可以自己打包，见下文「打包桌面应用」。
-
-**方式二：浏览器**
+也可以不开桌面应用，直接在浏览器里用：
 
 ```bash
 cd backend
@@ -337,10 +324,10 @@ npx @tauri-apps/cli@2 build --bundles nsis        # Windows
 
 每次推送到 `main`，[GitHub Actions](.github/workflows/ci.yml) 会在 Windows / macOS / Linux 上跑后端测试，并在 GitHub 的 Windows x64 云电脑和 macOS 上打出安装包；推送 `v*` 标签时安装包自动发到 Releases。
 
-- 应用使用仓库里 `backend/.venv` 的后端：上游升级只需在 `backend` 里 `uv sync`，不用重新打包。找后端的顺序：环境变量 `FLOW_STUDIO_BACKEND` → 你在启动页选过的文件夹 → 打包时的仓库位置 → 用户目录下常见位置（`development/`、`Documents/`、`Desktop/` 里的 `flow-workbench`）。
+- 打包前先运行 `bash desktop/scripts/stage-runtime.sh`：把后端源码、`uv.lock`、界面和 uv 放进安装包（CI 会自动做）。装好的应用第一次打开时用这份 uv 按 `uv.lock` 装好环境，放在 `%LOCALAPPDATA%\FlowStudio\runtime`（Windows）或 `~/Library/Application Support/FlowStudio/runtime`（macOS）；应用升级后依赖有变化会自动再同步一次。
+- 找后端的顺序：环境变量 `FLOW_STUDIO_BACKEND` → 你在启动页选过的仓库 → 打包时的仓库位置 → 用户目录下常见位置（`development/`、`Documents/`、`Desktop/` 里的 `flow-workbench`，都要求 `backend/.venv` 已装好）→ 安装包自带的后端。
 - macOS 上后端通过交互式 zsh 启动，能读到 `~/.zshrc` 里的代理设置；日志在 `~/Library/Logs/FlowStudio/backend.log`。Windows 上直接启动、不弹命令行窗口，日志在 `%LOCALAPPDATA%\FlowStudio\Logs\backend.log`。
 - 8780 端口上已经有后端（比如开发时手动起的）就直接复用，退出时不会关掉它。
-- 应用没有签名公证：Mac 第一次打开被拦的话，在「系统设置 → 隐私与安全性」里点「仍要打开」；Windows 弹出 SmartScreen 时点「更多信息 → 仍要运行」。
 
 ## 项目结构
 
@@ -362,7 +349,7 @@ tasks/      开发记录：待办、经验教训
 ## 测试
 
 ```bash
-cd backend && uv run pytest -q        # 140 项，不联网、不扣点；智能体用假脚本模拟
+cd backend && uv run pytest -q        # 152 项，不联网、不扣点；智能体用假脚本模拟
 ```
 
 ## 已知限制

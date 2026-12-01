@@ -7,3 +7,4 @@ node_modules/
 .pytest_cache/
 dist/
 chrome-prof/
+desktop/src-tauri/runtime/

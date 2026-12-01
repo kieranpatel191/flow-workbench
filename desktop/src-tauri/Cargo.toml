@@ -1,7 +1,7 @@
 [package]
 name = "flow-studio"
-version = "0.2.0"
-description = "Flow 工作台：gflow-cli 的 Mac 外壳"
+version = "0.2.1"
+description = "Flow 工作台：gflow-cli 的桌面外壳（macOS / Windows）"
 edition = "2021"
 
 [build-dependencies]

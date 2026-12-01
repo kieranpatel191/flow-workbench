@@ -22,6 +22,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
+from studio.auth import Auth
 from studio.engine import Engine, EngineError
 from studio.platform import default_home
 from studio.frames import FrameError, Frames
@@ -350,9 +351,12 @@ class Studio:
 
     def __init__(self, *, engine: Engine | None = None, policy: Policy | None = None,
                  reader: GflowDbReader | None = None, media: MediaLibrary | None = None,
-                 quoter: Quoter | None = None, start_engine: bool = True) -> None:
+                 quoter: Quoter | None = None, auth: Auth | None = None, start_engine: bool = True) -> None:
         self.hub = Hub()
         self.engine = engine or Engine()
+        self.auth = auth or Auth()
+        self.auth.on_change = self._on_auth
+        self._auth_ok = False
         self.policy = policy or Policy(PolicyStore(studio_home() / "studio.db"))
         self.jobs: dict[str, Job] = {}
         self.reader = reader or GflowDbReader(gflow_db_path(), app_task_ids=self._app_task_ids)
@@ -395,7 +399,27 @@ class Studio:
             except EngineError as e:
                 self.emit("engine.status", running=False, error=str(e))
             self._spawn(self._warm_balance())
+            self._spawn(self.auth.check())
         self._spawn(self._pump_watch())
+
+    def _on_auth(self, snap: dict[str, Any]) -> None:
+        """登录状态变了就告诉界面；刚登录成功时重启引擎、刷新余额，让新登录马上生效。"""
+        self.emit("auth.status", **snap)
+        was, self._auth_ok = self._auth_ok, snap.get("state") == "ok"
+        if self._auth_ok and not was and self.start_engine:
+            self._spawn(self._after_login())
+
+    async def _after_login(self) -> None:
+        # 有任务还在排队或在 Flow 上生成时不重启引擎（会打断它们），新登录下次启动时生效
+        busy = any(j.state in ("scheduled", "awaiting_approval", "waiting_pace", "dispatching") for j in self.jobs.values()) \
+            or any(t.stage not in TERMINAL_STAGES for t in self.watcher.latest())
+        if self.engine.running and not busy:
+            with contextlib.suppress(Exception):
+                await self.engine.stop()
+                await self.engine.start()
+                self.emit("engine.status", running=True)
+        await self._warm_balance()
+        self.emit("credits.changed")
 
     async def _warm_balance(self) -> None:
         """启动时先读一次余额（只读，不扣点），界面打开就能看到。"""
@@ -405,6 +429,7 @@ class Studio:
     async def stop(self) -> None:
         for t in list(self._bg):
             t.cancel()
+        await self.auth.close()
         await self.engine.stop()
         self.reader.close()
         close_media = getattr(self.media, "close", None)
@@ -576,6 +601,7 @@ class Studio:
         pace, budget = self.policy.pace(), self.policy.budget()
         return {
             "engine": {"running": self.engine.running},
+            "auth": self.auth.snapshot(),
             "tasks": [dataclasses.asdict(t) for t in self.watcher.latest()],
             "jobs": [j.public() for j in self.jobs.values() if j.state not in ("undone",)][-50:],
             "pace": {"settings": dataclasses.asdict(pace), "heat": self.policy.heat(),
@@ -612,7 +638,15 @@ def create_app(studio: Studio | None = None) -> FastAPI:
     if (app_dir / "index.html").exists():
         from fastapi.staticfiles import StaticFiles
 
-        app.mount("/app", StaticFiles(directory=app_dir), name="app")
+        class _Revalidate(StaticFiles):
+            """界面脚本每次都向后端核对（ETag 没变就 304），升级应用后不会用到 WebView 缓存里的旧脚本。"""
+
+            def file_response(self, *a: Any, **k: Any) -> Any:
+                resp = super().file_response(*a, **k)
+                resp.headers["Cache-Control"] = "no-cache"
+                return resp
+
+        app.mount("/app", _Revalidate(directory=app_dir), name="app")
 
         @app.get("/", include_in_schema=False)
         async def index() -> FileResponse:
@@ -721,6 +755,22 @@ def create_app(studio: Studio | None = None) -> FastAPI:
     @app.post("/api/quote")
     async def quote(body: QuoteIn) -> dict[str, Any]:
         return await s.quoter.quote(body.kind, body.args)
+
+    @app.get("/api/auth")
+    async def auth_status(refresh: bool = False) -> dict[str, Any]:
+        return await s.auth.status(refresh=refresh)
+
+    @app.post("/api/auth/login")
+    async def auth_login() -> dict[str, Any]:
+        try:
+            return await s.auth.login()
+        except OSError as e:
+            raise HTTPException(500, f"gflow 没能运行：{e}") from None
+
+    @app.post("/api/auth/cancel")
+    async def auth_cancel() -> dict[str, Any]:
+        await s.auth.cancel_login()
+        return s.auth.snapshot()
 
     @app.get("/api/credits")
     async def credits(refresh: bool = False) -> dict[str, Any]:

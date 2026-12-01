@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
+from functools import cache
 from pathlib import Path
 from urllib.parse import quote
 
@@ -32,3 +34,17 @@ def sqlite_ro_uri(path: Path) -> str:
     if not p.startswith("/"):
         p = "/" + p
     return f"file:{quote(p, safe='/:')}?mode=ro"
+
+
+@cache
+def ffmpeg_exe() -> str | None:
+    """本机装的 ffmpeg 优先；没有就用 imageio-ffmpeg 自带的那一份（Windows 用户一般没装 ffmpeg）。"""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # 没装这个包或包里没有本平台的二进制
+        return None

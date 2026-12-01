@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from studio.platform import sqlite_ro_uri
+from studio.platform import ffmpeg_exe, sqlite_ro_uri
 
 import asyncio
 import hashlib
 import os
 import re
-import shutil
 from datetime import UTC, datetime
 import sqlite3
 import threading
@@ -447,7 +446,7 @@ class MediaLibrary:
         except OSError:
             pass
 
-        ffmpeg_bin = shutil.which("ffmpeg")
+        ffmpeg_bin = ffmpeg_exe()
         if ffmpeg_bin is None:
             return None
 

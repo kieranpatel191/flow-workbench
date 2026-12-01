@@ -290,6 +290,25 @@ kbd{font:500 10.5px/1 var(--font);padding:2px 5px;border-radius:5px;background:v
 .center-in{padding:18px 22px 28px;display:flex;flex-direction:column;gap:18px;max-width:900px;margin:0 auto}
 
 /* 创作卡 */
+/* Google 登录提示条（没登录 / 登录失效 / 正在登录） */
+.authbar{display:flex;align-items:center;gap:12px;margin:0 0 12px;padding:12px 14px;border-radius:14px;background:var(--card);box-shadow:0 0 0 .5px var(--hair),inset 3px 0 0 var(--accent),0 6px 18px -12px rgba(0,0,0,.18);animation:abIn .32s cubic-bezier(.2,.8,.2,1)}
+.authbar .ab-ic{flex:none;width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent)}
+.authbar .ab-ic svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round}
+.authbar .ab-t{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.authbar .ab-t b{font-size:13px;font-weight:600;color:var(--ink)}
+.authbar .ab-t span{font-size:12px;color:var(--ink2);line-height:1.5}
+.authbar .ab-n{color:var(--warn)!important}.authbar .ab-n a{color:var(--accent);margin-left:6px;text-decoration:none}
+.authbar .ab-e{color:var(--bad)!important}
+.authbar .ab-b{flex:none;height:30px;padding:0 14px;border:0;border-radius:9px;background:var(--accent);color:#fff;font:600 12.5px/1 inherit;font-family:inherit;cursor:pointer;transition:filter .15s,transform .15s}
+.authbar .ab-b:hover{filter:brightness(1.08)}.authbar .ab-b:active{transform:scale(.97)}
+.authbar .ab-b.ghost{background:var(--fill2);color:var(--ink)}
+.authbar .spin{width:16px;height:16px;border-radius:50%;border:2px solid var(--accent-soft);border-top-color:var(--accent);animation:abSpin .8s linear infinite}
+.authbar.nudge{animation:abNudge .42s ease}
+@keyframes abIn{from{opacity:0;transform:translateY(-6px)}}
+@keyframes abSpin{to{transform:rotate(360deg)}}
+@keyframes abNudge{20%{transform:translateX(-5px)}45%{transform:translateX(5px)}70%{transform:translateX(-3px)}}
+@media (prefers-reduced-motion:reduce){.authbar,.authbar.nudge{animation:none}.authbar .spin{animation-duration:2s}}
+@media (max-width:620px){.authbar{flex-wrap:wrap}.authbar .ab-b{margin-left:46px}}
 .comp{border-radius:14px;background:var(--card);box-shadow:0 0 0 .5px var(--hair),0 6px 18px -12px rgba(0,0,0,.18);display:flex;flex-direction:column}
 .comp-top{padding:14px 14px 0;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .seg{display:inline-flex;background:var(--fill);border-radius:8px;padding:2px;gap:2px;position:relative}

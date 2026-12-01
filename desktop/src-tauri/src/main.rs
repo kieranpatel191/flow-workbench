@@ -2,7 +2,8 @@
 // - 启动时拉起本机后端（studio serve），退出时让它正常关闭（它会顺带关掉 gflow serve）；
 // - 窗口直接加载 http://127.0.0.1:8780，界面与浏览器里的完全一样；
 // - 通知和角标（macOS Dock 数字 / Windows 任务栏闪烁）由这里订阅后端的实时事件来做，网页拿不到这些原生能力；
-// - 找不到后端时，启动页让你选一次 flow-workbench 文件夹，记住以后不再问。
+// - 后端：本机有开发用的 flow-workbench 仓库（装好了 .venv）就用它；否则用安装包里自带的那份——
+//   第一次打开时用自带的 uv 在用户目录里装好 Python 和依赖（约 1–3 分钟，只需一次），之后秒开。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs::{self, OpenOptions};
@@ -49,8 +50,8 @@ fn saved_repo_file(app: &AppHandle) -> Option<PathBuf> {
     app.path().app_config_dir().ok().map(|d| d.join("backend-repo.txt"))
 }
 
-/// 依次找：环境变量 → 你选过的文件夹 → 构建时的仓库 → 几个常见位置
-fn find_backend(app: &AppHandle) -> Option<PathBuf> {
+/// 开发用的后端：环境变量 → 你选过的文件夹 → 构建时的仓库 → 几个常见位置（都要求 .venv 已装好）
+fn find_dev_backend(app: &AppHandle) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("FLOW_STUDIO_BACKEND") {
         let p = PathBuf::from(p);
         if p.is_file() {
@@ -73,11 +74,154 @@ fn find_backend(app: &AppHandle) -> Option<PathBuf> {
 
 fn log_path() -> PathBuf {
     if cfg!(windows) {
-        let base = std::env::var("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|_| home().join("AppData").join("Local"));
-        base.join("FlowStudio").join("Logs").join("backend.log")
+        data_root().join("Logs").join("backend.log")
     } else {
         home().join("Library/Logs/FlowStudio/backend.log")
     }
+}
+
+// ---------------------------------------------------------------- 安装包自带的后端
+/// 本机可写的数据目录：Windows 在 %LOCALAPPDATA%\FlowStudio（路径短，避开 260 字符限制），macOS 在「应用程序支持」
+fn data_root() -> PathBuf {
+    if cfg!(windows) {
+        let base = std::env::var("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|_| home().join("AppData").join("Local"));
+        base.join("FlowStudio")
+    } else {
+        home().join("Library/Application Support/FlowStudio")
+    }
+}
+
+/// 安装包里的 runtime/：backend 源码与 uv.lock、界面 app/、bin/uv
+fn bundled_runtime(app: &AppHandle) -> Option<PathBuf> {
+    let r = app.path().resource_dir().ok()?.join("runtime");
+    let uv = r.join("bin").join(if cfg!(windows) { "uv.exe" } else { "uv" });
+    (uv.is_file() && r.join("backend").join("uv.lock").is_file()).then_some(r)
+}
+
+fn venv_studio(venv: &Path) -> PathBuf {
+    if cfg!(windows) { venv.join("Scripts").join("studio.exe") } else { venv.join("bin").join("studio") }
+}
+
+/// 版本 + 依赖锁 + 后端源码的指纹：变了（升级应用）就重新同步一次环境
+fn runtime_stamp(rt: &Path) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |b: &[u8]| for x in b { h ^= *x as u64; h = h.wrapping_mul(0x0100_0000_01b3); };
+    feed(env!("CARGO_PKG_VERSION").as_bytes());
+    for f in ["uv.lock", "pyproject.toml"] {
+        feed(&fs::read(rt.join("backend").join(f)).unwrap_or_default());
+    }
+    format!("{}-{h:016x}", env!("CARGO_PKG_VERSION"))
+}
+
+fn uv_command(uv: &Path) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new(uv);
+        c.creation_flags(0x0800_0000);
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        // 同 backend_command：经交互式 zsh 拿到 ~/.zshrc 里的代理，下载 Python 和依赖才连得上
+        let mut c = Command::new("/bin/zsh");
+        c.arg("-ilc").arg("exec \"$0\" \"$@\"").arg(uv);
+        c
+    }
+}
+
+/// 把 uv 的输出翻成一句给人看的进度
+fn progress_line(line: &str) -> Option<String> {
+    let l = line.trim();
+    let lower = l.to_ascii_lowercase();
+    if lower.contains("cpython") && (lower.contains("download") || lower.contains("install")) {
+        return Some("正在下载 Python…".into());
+    }
+    if lower.starts_with("resolved") || lower.starts_with("using cpython") || lower.starts_with("creating virtual") {
+        return Some("正在准备依赖清单…".into());
+    }
+    if lower.starts_with("downloading") || lower.starts_with("downloaded") || lower.starts_with("prepared") {
+        let what = l.split_whitespace().nth(1).unwrap_or("");
+        return Some(if what.is_empty() { "正在下载依赖…".into() } else { format!("正在下载依赖：{what}") });
+    }
+    if lower.starts_with("installed") || lower.starts_with("built") || lower.starts_with("building") {
+        return Some("正在安装依赖…".into());
+    }
+    None
+}
+
+/// 确保自带后端的环境已装好；返回 studio 程序路径。第一次会下载 Python 和依赖。
+fn prepare_runtime(rt: &Path, window: &WebviewWindow) -> Result<PathBuf, String> {
+    let data = data_root().join("runtime");
+    let venv = data.join("venv");
+    let studio = venv_studio(&venv);
+    let stamp = runtime_stamp(rt);
+    let stamp_file = data.join("ready.txt");
+    if studio.is_file() && fs::read_to_string(&stamp_file).map(|s| s.trim() == stamp).unwrap_or(false) {
+        return Ok(studio);
+    }
+    let first = !studio.is_file();
+    show_progress(window, if first { "第一次打开，正在准备运行环境" } else { "应用已更新，正在同步运行环境" },
+        if first { "下载 Python 和依赖，约 1–3 分钟，只需要这一次" } else { "通常十几秒" });
+    fs::create_dir_all(&data).map_err(|e| format!("建不了数据目录 {}：{e}", data.display()))?;
+    let log = data.join("setup.log");
+    let uv = rt.join("bin").join(if cfg!(windows) { "uv.exe" } else { "uv" });
+    let mut cmd = uv_command(&uv);
+    cmd.args(["sync", "--frozen", "--no-dev", "--python", "3.12", "--project"]).arg(rt.join("backend"))
+        .env("UV_PROJECT_ENVIRONMENT", &venv)
+        .env("UV_PYTHON_INSTALL_DIR", data.join("python"))
+        .env("UV_CACHE_DIR", data.join("cache"))
+        .env("UV_PYTHON_PREFERENCE", "only-managed")
+        .env("UV_NO_CONFIG", "1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("自带的 uv 没能运行：{e}"))?;
+    let out = child.stdout.take();
+    let err = child.stderr.take();
+    let tail: std::sync::Arc<Mutex<Vec<String>>> = Default::default();
+    let mut readers = Vec::new();
+    for pipe in [out.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>), err.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
+        let (w, tail, log) = (window.clone(), tail.clone(), log.clone());
+        readers.push(thread::spawn(move || {
+            let mut f = OpenOptions::new().create(true).append(true).open(&log).ok();
+            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                if let Some(f) = f.as_mut() {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{line}");
+                }
+                if let Some(p) = progress_line(&line) {
+                    show_step(&w, &p);
+                }
+                let mut t = tail.lock().unwrap();
+                t.push(line);
+                if t.len() > 8 {
+                    t.remove(0);
+                }
+            }
+        }));
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    for r in readers {
+        let _ = r.join();
+    }
+    if !status.success() || !studio.is_file() {
+        let t = tail.lock().unwrap().join("\n");
+        return Err(format!("准备运行环境失败（多半是网络连不上 Python 或 PyPI 的下载地址）。\n{t}\n完整日志：\n{}", log.display()));
+    }
+    let _ = fs::write(&stamp_file, &stamp);
+    Ok(studio)
+}
+
+/// 启动用的后端：(studio 程序, 界面目录)。界面目录只有自带后端才需要指定。
+fn resolve_backend(app: &AppHandle, window: &WebviewWindow) -> Result<(PathBuf, Option<PathBuf>), String> {
+    if let Some(bin) = find_dev_backend(app) {
+        return Ok((bin, None));
+    }
+    let Some(rt) = bundled_runtime(app) else {
+        return Err("安装包里没有自带后端（开发版需要先运行 desktop/scripts/stage-runtime.sh）".into());
+    };
+    let bin = prepare_runtime(&rt, window)?;
+    Ok((bin, Some(rt.join("app"))))
 }
 
 fn port_open() -> bool {
@@ -85,7 +229,7 @@ fn port_open() -> bool {
 }
 
 /// 已经有后端在跑（比如开发时手动起的）就直接用；否则拉起一个。
-fn start_backend(bin: &Path) -> Result<Option<Child>, String> {
+fn start_backend(bin: &Path, app_dir: Option<&Path>) -> Result<Option<Child>, String> {
     if port_open() {
         return Ok(None);
     }
@@ -94,6 +238,10 @@ fn start_backend(bin: &Path) -> Result<Option<Child>, String> {
     let out = OpenOptions::new().create(true).append(true).open(&log).map_err(|e| e.to_string())?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = backend_command(bin);
+    if let Some(d) = app_dir {
+        cmd.env("FLOW_STUDIO_APP_DIR", d);
+    }
+    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8").env("GFLOW_CLI_UPDATE_CHECK", "0");
     cmd.stdin(Stdio::null()).stdout(out).stderr(err);
     cmd.spawn().map(Some).map_err(|e| format!("后端没能启动：{e}"))
 }
@@ -136,14 +284,20 @@ fn stop_backend(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn js_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap()
+}
+
 fn show_error(window: &WebviewWindow, title: &str, detail: &str, can_pick: bool) {
-    let js = format!(
-        "window.showError && showError({}, {}, {})",
-        serde_json::to_string(title).unwrap(),
-        serde_json::to_string(detail).unwrap(),
-        can_pick
-    );
-    let _ = window.eval(&js);
+    let _ = window.eval(&format!("window.showError && showError({}, {}, {})", js_str(title), js_str(detail), can_pick));
+}
+
+fn show_progress(window: &WebviewWindow, title: &str, detail: &str) {
+    let _ = window.eval(&format!("window.showProgress && showProgress({}, {})", js_str(title), js_str(detail)));
+}
+
+fn show_step(window: &WebviewWindow, step: &str) {
+    let _ = window.eval(&format!("window.showStep && showStep({})", js_str(step)));
 }
 
 /// 找后端 → 拉起 → 等就绪 → 窗口切到工作台 → 开始收事件
@@ -156,16 +310,18 @@ fn boot(app: AppHandle, window: WebviewWindow) {
             show_error(w, t, d, pick);
             BOOTING.store(false, Ordering::SeqCst);
         };
+        show_progress(&window, "正在启动工作台…", "启动 gflow 引擎，通常几秒钟");
         let child = if port_open() {
             None
         } else {
-            let Some(bin) = find_backend(&app) else {
-                return done(&window, "没找到工作台后端",
-                    "先把 flow-workbench 仓库克隆到本机，在 backend 目录运行 uv sync，\n然后点下面的按钮选中这个仓库文件夹。", true);
+            let (bin, app_dir) = match resolve_backend(&app, &window) {
+                Ok(v) => v,
+                Err(e) => return done(&window, "运行环境没准备好", &e, false),
             };
-            match start_backend(&bin) {
+            show_progress(&window, "正在启动工作台…", "启动 gflow 引擎，通常几秒钟");
+            match start_backend(&bin, app_dir.as_deref()) {
                 Ok(c) => c,
-                Err(e) => return done(&window, "工作台后端没起来", &e, true),
+                Err(e) => return done(&window, "工作台后端没起来", &e, false),
             }
         };
         *app.state::<Backend>().0.lock().unwrap() = child;
@@ -180,11 +336,19 @@ fn boot(app: AppHandle, window: WebviewWindow) {
             thread::sleep(Duration::from_millis(250));
         }
         let detail = format!("等了 60 秒还没响应。日志在\n{}", log_path().display());
-        done(&window, "工作台后端没响应", &detail, true);
+        done(&window, "工作台后端没响应", &detail, false);
     });
 }
 
-/// 启动页上的「选择 flow-workbench 文件夹」
+/// 启动页上的「重试」
+#[tauri::command]
+fn retry_boot(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        boot(app.clone(), w);
+    }
+}
+
+/// 启动页上的「改用本机的 flow-workbench 仓库」（开发者用）
 #[tauri::command]
 async fn choose_backend(app: AppHandle) -> Result<String, String> {
     let picked = app.dialog().file().set_title("选择 flow-workbench 仓库文件夹").blocking_pick_folder();
@@ -405,7 +569,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![choose_backend])
+        .invoke_handler(tauri::generate_handler![choose_backend, retry_boot])
         .setup(|app| {
             #[allow(unused_mut)]
             let mut wb = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
