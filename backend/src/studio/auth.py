@@ -114,7 +114,7 @@ class Auth:
         async with self._lock:
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    *self._gflow(), "auth", "status", env=self.env,
+                    *self._gflow(), "auth", "status", env={**self.env, "GFLOW_CLI_BROWSER_VISIBILITY": "headless"},
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 )
                 try:

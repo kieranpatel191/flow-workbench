@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -313,7 +314,7 @@ async def test_balance_cache_refresh_expiry_and_error() -> None:
     assert r1["credits"] == 25050 and r1["source"] == "flow" and r1["at"].endswith("Z")
     assert calls[0][1:] == ("credits", "user", "--json")
 
-    clk.tick(119)
+    clk.tick(599)
     r2 = await q.balance()
     assert r2 == {"credits": 25050, "source": "cache", "at": r1["at"]}
     assert len(calls) == 1
@@ -323,8 +324,8 @@ async def test_balance_cache_refresh_expiry_and_error() -> None:
     assert r3["credits"] == 25040 and r3["source"] == "flow"
     assert len(calls) == 2
 
-    # 120 秒后过期
-    clk.tick(120)
+    # 10 分钟后过期
+    clk.tick(600)
     r4 = await q.balance()
     assert r4["credits"] == 25030 and r4["source"] == "flow"
     assert len(calls) == 3
@@ -335,3 +336,44 @@ async def test_balance_cache_refresh_expiry_and_error() -> None:
     q_err = Quoter(run=fail_run, clock=clk)
     r_err = await q_err.balance()
     assert r_err["credits"] is None and r_err["source"] == "error" and r_err["at"].endswith("Z")
+
+
+async def test_balance_concurrent_reads_share_one_call() -> None:
+    """几个页面同时要余额：只调用一次 gflow（同时调用会抢同一个浏览器档案，报 ProfileLockedError）。"""
+    calls: list[tuple[str, ...]] = []
+    gate = asyncio.Event()
+
+    async def slow_run(*args: str) -> tuple[int, str, str]:
+        calls.append(args)
+        await gate.wait()
+        return 0, json.dumps({"status": "ok", "credits": 100}), ""
+
+    q = Quoter(run=slow_run)
+    tasks = [asyncio.create_task(q.balance(refresh=i == 0)) for i in range(4)]
+    await asyncio.sleep(0.05)
+    gate.set()
+    results = await asyncio.gather(*tasks)
+    assert len(calls) == 1 and all(r["credits"] == 100 for r in results)
+    # 读完以后再要：走缓存，不再调用
+    assert (await q.balance())["source"] == "cache" and len(calls) == 1
+
+
+async def test_balance_uses_headless_browser_by_default(monkeypatch) -> None:
+    """默认读余额时，gflow 子进程带 GFLOW_CLI_BROWSER_VISIBILITY=headless（不在屏幕上弹出 Flow 页面）。"""
+    import studio.quote as quote_mod
+
+    seen: dict[str, str] = {}
+
+    class FakeProc:
+        returncode = 0
+
+        async def communicate(self):
+            return json.dumps({"status": "ok", "credits": 7}).encode(), b""
+
+    async def fake_exec(*args, env=None, **kw):
+        seen.update(env or {})
+        return FakeProc()
+
+    monkeypatch.setattr(quote_mod.asyncio, "create_subprocess_exec", fake_exec)
+    r = await Quoter().balance()
+    assert r["credits"] == 7 and seen.get("GFLOW_CLI_BROWSER_VISIBILITY") == "headless"

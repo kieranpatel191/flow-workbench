@@ -250,3 +250,11 @@ def create_app_for(s):
     from studio.api import create_app
 
     return create_app(s)
+
+
+async def test_status_check_runs_headless(tmp_path):
+    """查登录状态时，gflow 带无窗口模式，不在屏幕上弹出浏览器。"""
+    script = tmp_path / "env_gflow.py"
+    script.write_text("import os; print('Flow session verified as a@b.com.' if os.environ.get('GFLOW_CLI_BROWSER_VISIBILITY') == 'headless' else 'visible')", encoding="utf-8")
+    a = Auth(cmd=[sys.executable, str(script)])
+    assert (await a.check())["state"] == "ok"

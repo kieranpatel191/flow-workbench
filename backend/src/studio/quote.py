@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import time
@@ -24,7 +25,7 @@ from studio.engine import gflow_bin
 log = structlog.get_logger(__name__)
 
 QUOTE_TTL_S = 600.0
-BALANCE_TTL_S = 120.0
+BALANCE_TTL_S = 600.0   # 余额 10 分钟内复用：每读一次 gflow 都可能要开一次浏览器
 _SUBPROCESS_TIMEOUT_S = 120.0
 _CREDIT_CAP_EXIT_CODE = 45
 _DEFAULT_QUOTE_PROMPT = "quote"
@@ -113,12 +114,17 @@ def _normalize_model(value: str) -> str:
     return _MODEL_TO_CLI.get(key, stripped)
 
 
-async def _run_gflow(*args: str, timeout: float = _SUBPROCESS_TIMEOUT_S) -> tuple[int, str, str]:
+# 只读的 gflow 调用（读余额）用无窗口浏览器：gflow 读不到时会打开 Flow 页面去读，默认是有窗口的，会在你屏幕上一闪
+HEADLESS_ENV = {"GFLOW_CLI_BROWSER_VISIBILITY": "headless"}
+
+
+async def _run_gflow(*args: str, timeout: float = _SUBPROCESS_TIMEOUT_S,
+                     extra_env: dict[str, str] | None = None) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=os.environ.copy(),
+        env={**os.environ, **(extra_env or {})},
     )
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
@@ -269,8 +275,12 @@ class Quoter:
         clock: Callable[[], float] = time.time,
         *,
         balance_ttl_s: float = BALANCE_TTL_S,
+        balance_run: RunFn | None = None,
     ) -> None:
         self._run = run
+        # 读余额：默认用无窗口浏览器；测试注入了 run 时沿用它
+        self._balance_run = balance_run or (functools.partial(_run_gflow, extra_env=HEADLESS_ENV) if run is _run_gflow else run)
+        self._balance_inflight: asyncio.Future[dict[str, Any]] | None = None
         self.ttl_s = ttl_s
         self.balance_ttl_s = balance_ttl_s
         self._clock = clock
@@ -396,10 +406,15 @@ class Quoter:
                 "at": self._balance_cache.at,
                 "source": "cache",
             }
+        # 同一时间只读一次：几个页面同时来要余额时共用这一次（否则 gflow 档案被占用，报 ProfileLockedError）
+        if self._balance_inflight is None or self._balance_inflight.done():
+            self._balance_inflight = asyncio.ensure_future(self._read_balance())
+        return await asyncio.shield(self._balance_inflight)
 
+    async def _read_balance(self) -> dict[str, Any]:
         cmd = [gflow_bin(), "credits", "user", "--json"]
         try:
-            code, stdout, stderr = await self._run(*cmd)
+            code, stdout, stderr = await self._balance_run(*cmd)
         except Exception as exc:  # noqa: BLE001
             log.error("credits.subprocess_exception", error=str(exc))
             return {

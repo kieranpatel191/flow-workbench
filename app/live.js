@@ -369,7 +369,8 @@
       else if (/auth-required|no-profile|auth|login/.test(r.error?.type || "")) { ok = true; $("#bal").textContent = "登录后显示"; $("#balTop").textContent = "—"; } } catch (e) {}
     if (!ok) credRetry = setTimeout(() => loadCredits(false), [5, 15, 30, 60][Math.min(credTries++, 3)] * 1000);
   }
-  setInterval(() => loadCredits(false), 5 * 60 * 1000);
+  // 定时刷新余额：15 分钟一次，页面在后台时不读（每读一次 gflow 可能要开一次浏览器；任务结束后另会刷新）
+  setInterval(() => { if (!document.hidden) loadCredits(false); }, 15 * 60 * 1000);
   async function loadSettings() { await refreshState(); }
 
   // 设置窗口：关闭时把改动写回后端
