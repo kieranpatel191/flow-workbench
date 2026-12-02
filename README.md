@@ -327,7 +327,7 @@ npx @tauri-apps/cli@2 build --bundles nsis        # Windows
 每次推送到 `main`，[GitHub Actions](.github/workflows/ci.yml) 会在 Windows / macOS / Linux 上跑后端测试，并在 GitHub 的 Windows x64 云电脑和 macOS 上打出安装包；推送 `v*` 标签时安装包自动发到 Releases。
 
 - 打包前先运行 `bash desktop/scripts/stage-runtime.sh`：把后端源码、`uv.lock`、界面和 uv 放进安装包（CI 会自动做）。装好的应用第一次打开时用这份 uv 按 `uv.lock` 装好环境，放在 `%LOCALAPPDATA%\FlowStudio\runtime`（Windows）或 `~/Library/Application Support/FlowStudio/runtime`（macOS）；应用升级后依赖有变化会自动再同步一次。
-- 推送 `v*` 标签时，如果 macOS 打包任务排不上 GitHub 的 Apple 芯片云电脑（失败信息是 "The job was not acquired by Runner"），在 Apple 芯片的 Mac 上检出这个标签，运行 `bash desktop/scripts/release-mac-local.sh v0.2.2`，脚本会在本机打 dmg 并传到对应版本的 Releases。
+- 推送 `v*` 标签时，如果 macOS 打包任务排不上 GitHub 的 Apple 芯片云电脑（失败信息是 "The job was not acquired by Runner"），在 Apple 芯片的 Mac 上检出这个标签，运行 `bash desktop/scripts/release-mac-local.sh v0.2.3`，脚本会在本机打 dmg 并传到对应版本的 Releases。
 - 找后端的顺序：环境变量 `FLOW_STUDIO_BACKEND` → 你在启动页选过的仓库 → 打包时的仓库位置 → 用户目录下常见位置（`development/`、`Documents/`、`Desktop/` 里的 `flow-workbench`，都要求 `backend/.venv` 已装好）→ 安装包自带的后端。
 - macOS 上后端通过交互式 zsh 启动，能读到 `~/.zshrc` 里的代理设置；日志在 `~/Library/Logs/FlowStudio/backend.log`。Windows 上直接启动、不弹命令行窗口，日志在 `%LOCALAPPDATA%\FlowStudio\Logs\backend.log`。
 - 8780 端口上已经有后端（比如开发时手动起的）就直接复用，退出时不会关掉它。
